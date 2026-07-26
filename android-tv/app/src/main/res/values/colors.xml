@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 谱表纸感背景(对齐 Web #f8fafc) -->
+    <color name="score_paper">#FFF8FAFC</color>
+    <!-- 启动黑底,防 Compose 渲染前闪白 -->
+    <color name="black">#FF000000</color>
+</resources>

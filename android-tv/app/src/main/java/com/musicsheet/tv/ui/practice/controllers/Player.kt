@@ -1,0 +1,230 @@
+package com.musicsheet.tv.ui.practice.controllers
+
+import android.util.Log
+import com.musicsheet.tv.audio.SynthEngine
+import com.musicsheet.tv.core.model.ActiveStaff
+import com.musicsheet.tv.core.model.Note
+import com.musicsheet.tv.core.model.Piece
+import com.musicsheet.tv.core.model.durationBeats
+import com.musicsheet.tv.core.model.isChordTail
+import com.musicsheet.tv.core.model.noteStartBeats
+import com.musicsheet.tv.core.model.totalBeatsOf
+import kotlin.math.max
+import kotlin.math.min
+
+// 播放器 + 节拍时钟 —— 移植自 Web player.ts
+// 核心:beat 是唯一时间真值。音频时钟(SynthEngine 的样本时钟)驱动 beat 推进,
+// 每帧 onTick(beat) 回调驱动 UI 动画。音频与动画同源(零漂移)。
+
+/** 调度条目 */
+private data class SchedEntry(
+    val index: Int, val staff: ActiveStaff,
+    val startBeat: Double, val endBeat: Double, val voiceBeats: Double,
+)
+
+enum class PlayerState { STOPPED, PLAYING, PAUSED }
+
+class Player(private val synth: SynthEngine) {
+    companion object { private const val TAG = "Player" }
+
+    private var treble: List<Note> = emptyList()
+    private var bass: List<Note> = emptyList()
+    private var treblePiece: Piece? = null
+    private var bassPiece: Piece? = null
+    private var schedule: List<SchedEntry> = emptyList()
+    private var totalBeats: Double = 0.0
+    private var bpb: Double = 4.0
+
+    private var bpm: Double = 100.0
+    private var startBeat: Double = 0.0
+    private var originSynthTime: Double = 0.0  // beat=0 对应的 synth 时钟
+    private var state: PlayerState = PlayerState.STOPPED
+
+    /** 每帧回调(beat 当前位置) */
+    var onTick: ((Double) -> Unit)? = null
+    var onStateChange: ((PlayerState) -> Unit)? = null
+
+    /** tickGen 守卫 ★:每次 playFrom 自增,旧的循环检测 gen 不匹配就停,防 AB seek 残留 */
+    private val tickGen = java.util.concurrent.atomic.AtomicLong(0)
+
+    fun setScore(trebleP: Piece, bassP: Piece) {
+        treblePiece = trebleP
+        bassPiece = bassP
+        treble = trebleP.treble
+        bass = bassP.bass
+        bpb = com.musicsheet.tv.core.model.beatsPerBar(trebleP.time)
+        schedule = computeSchedule(trebleP, bassP)
+        // totalBeats = max(两组各自),snap 到小节
+        val tb = max(totalBeatsOf(treble), totalBeatsOf(bass))
+        totalBeats = com.musicsheet.tv.core.model.snapBeat(tb, bpb)
+        Log.i(TAG, "setScore: treble=${treble.size} bass=${bass.size} totalBeats=$totalBeats bpb=$bpb")
+    }
+
+    fun setBpm(v: Double) { bpm = v }
+    fun getState() = state
+    fun getTotalBeats() = totalBeats
+    fun getStartBeat() = startBeat
+
+    /** 当前 beat(音频时钟驱动) */
+    fun getCurrentBeat(): Double {
+        if (state != PlayerState.PLAYING) return startBeat
+        val secPerBeat = 60.0 / bpm
+        val elapsed = synth.currentTimeSec() - originSynthTime
+        // ★ Math.max 防 look-ahead 期间 UI 倒退
+        return max(startBeat, elapsed / secPerBeat)
+    }
+
+    /** 从指定 beat 开始播放 */
+    fun playFrom(beat: Double) {
+        if (schedule.isEmpty()) return
+        synth.start()
+        startBeat = max(0.0, min(beat, totalBeats))
+        val secPerBeat = 60.0 / bpm
+        // 60ms look-ahead 缓冲
+        val startSynthTime = synth.currentTimeSec() + 0.06
+        originSynthTime = startSynthTime - startBeat * secPerBeat
+
+        // 调度所有"在 beat 之后才结束"的音
+        for (e in schedule) {
+            if (e.endBeat <= startBeat) continue
+            val notes = if (e.staff == ActiveStaff.TREBLE) treble else bass
+            val n = notes.getOrNull(e.index) ?: continue
+            if (n.midi == null || e.voiceBeats <= 0) continue  // 休止或 tie 静默
+            // 该音实际起止(被 seek 切开的从 startBeat 补发剩余)
+            val audibleStartBeat = max(e.startBeat, startBeat)
+            val audibleEndBeat = e.endBeat
+            val noteStartSec = (audibleStartBeat - startBeat) * secPerBeat
+            val noteDurSec = (audibleEndBeat - audibleStartBeat) * secPerBeat
+            if (noteDurSec > 0.01) {
+                synth.noteOn(n.midi, startSynthTime - synth.currentTimeSec() + noteStartSec, noteDurSec)
+            }
+        }
+        state = PlayerState.PLAYING
+        onStateChange?.invoke(state)
+        // 启动 tick 循环(新 gen)
+        val gen = tickGen.incrementAndGet()
+        startTickLoop(gen)
+        Log.i(TAG, "playFrom beat=$startBeat bpm=$bpm secPerBeat=$secPerBeat gen=$gen")
+    }
+
+    private fun startTickLoop(gen: Long) {
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val frameMs = 16L  // ~60fps
+        val tick = object : Runnable {
+            override fun run() {
+                if (gen != tickGen.get()) return  // ★ 旧循环停止
+                if (state != PlayerState.PLAYING) return
+                val beat = getCurrentBeat()
+                onTick?.invoke(beat)
+                if (beat >= totalBeats) {
+                    // 自然结束
+                    state = PlayerState.STOPPED
+                    onStateChange?.invoke(state)
+                    return
+                }
+                handler.postDelayed(this, frameMs)
+            }
+        }
+        handler.post(tick)
+    }
+
+    fun pause() {
+        if (state != PlayerState.PLAYING) return
+        startBeat = getCurrentBeat()
+        synth.allOff()
+        tickGen.incrementAndGet()  // 废掉旧循环
+        state = PlayerState.PAUSED
+        onStateChange?.invoke(state)
+    }
+
+    fun resume() { playFrom(startBeat) }
+
+    fun stop() {
+        synth.allOff()
+        tickGen.incrementAndGet()
+        startBeat = 0.0
+        state = PlayerState.STOPPED
+        onStateChange?.invoke(state)
+    }
+
+    /** seek 到指定 beat(andPlay=true 继续,否则暂停态) */
+    fun seek(beat: Double, andPlay: Boolean) {
+        val clamped = max(0.0, min(beat, totalBeats))
+        if (andPlay) {
+            playFrom(clamped)
+        } else {
+            synth.allOff()
+            tickGen.incrementAndGet()
+            startBeat = clamped
+            state = PlayerState.PAUSED
+            onTick?.invoke(startBeat)
+            onStateChange?.invoke(state)
+        }
+    }
+
+    // ── 调度表计算(移植 computeSchedule) ────────────────────────
+
+    private fun computeSchedule(trebleP: Piece, bassP: Piece): List<SchedEntry> {
+        val trebleSched = computeScheduleStaff(trebleP, ActiveStaff.TREBLE)
+        val bassSched = computeScheduleStaff(bassP, ActiveStaff.BASS)
+        return (trebleSched + bassSched).sortedBy { it.startBeat }
+    }
+
+    private fun computeScheduleStaff(piece: Piece, staff: ActiveStaff): List<SchedEntry> {
+        val notes = if (staff == ActiveStaff.TREBLE) piece.treble else piece.bass
+        if (notes.isEmpty()) return emptyList()
+        val tmp = piece.copy(activeStaff = staff)
+        val starts = noteStartBeats(tmp)
+        val raw = notes.mapIndexed { i, n ->
+            val d = durationBeats(n)
+            val tail = isChordTail(n, if (i > 0) notes[i - 1] else null)
+            Triple(starts[i], if (tail) starts[i] else starts[i] + d, d)
+        }
+        // 时隙分组(同 chordId 连续)
+        data class Slot(val a0: Int, val a1: Int)
+        val slots = mutableListOf<Slot>()
+        var i = 0
+        while (i < notes.size) {
+            val cid = notes[i].chordId
+            if (cid != null) {
+                var j = i
+                while (j < notes.size && notes[j].chordId == cid) j++
+                slots.add(Slot(i, j - 1)); i = j
+            } else {
+                slots.add(Slot(i, i)); i++
+            }
+        }
+        val out = notes.mapIndexed { idx, _ ->
+            SchedEntry(idx, staff, raw[idx].first, raw[idx].second, raw[idx].second - raw[idx].first)
+        }.toMutableList()
+        // tie 链处理
+        for (si in slots.indices) {
+            val (a0, a1) = slots[si].a0 to slots[si].a1
+            for (ai in a0..a1) {
+                if (!notes[ai].tieStart || notes[ai].midi == null) continue
+                var addBeats = 0.0
+                var curSi = si + 1
+                var chainMidi = notes[ai].midi
+                while (curSi < slots.size) {
+                    val (b0, b1) = slots[curSi].a0 to slots[curSi].a1
+                    var matchedIdx = -1
+                    for (bi in b0..b1) {
+                        if (notes[bi].tieEnd && notes[bi].midi == chainMidi) { matchedIdx = bi; break }
+                    }
+                    if (matchedIdx < 0) break
+                    addBeats += out[matchedIdx].voiceBeats
+                    // tieEnd 静默
+                    val e = out[matchedIdx]
+                    out[matchedIdx] = e.copy(voiceBeats = 0.0)
+                    if (notes[matchedIdx].tieStart) {
+                        curSi++
+                        chainMidi = notes[matchedIdx].midi!!
+                    } else break
+                }
+                val e = out[ai]
+                out[ai] = e.copy(voiceBeats = e.voiceBeats + addBeats)
+            }
+        }
+        return out
+    }
+}

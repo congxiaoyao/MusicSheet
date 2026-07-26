@@ -1,0 +1,166 @@
+package com.musicsheet.tv.ui.practice.widgets
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.graphicsLayer
+import com.musicsheet.tv.core.model.Note
+import com.musicsheet.tv.core.model.Piece
+import com.musicsheet.tv.core.model.durationBeats
+import com.musicsheet.tv.core.model.noteStartBeats
+import com.musicsheet.tv.ui.practice.coords.KeyRange
+import com.musicsheet.tv.ui.practice.coords.isBlack
+import com.musicsheet.tv.ui.practice.coords.midiToX
+import com.musicsheet.tv.ui.practice.coords.noteWidth
+
+// 瀑布(下落音符)—— 移植自 Web waterfall.ts
+// ★性能关键:单 Canvas drawBehind 直绘,每帧遍历所有 FallNote 重算位置,不用 N 个 Composable。
+// 所有视觉 = beat 的纯函数。
+
+// 常量(对齐 waterfall.ts:74-82)
+private const val PX_PER_BEAT = 170f       // 每拍下落像素
+private const val BLOCK_H_FACTOR = 1.0f    // 方块高 = duration × PX_PER_BEAT × factor。★必须 ≤1.0
+private const val BLOCK_H_MIN = 20f        // 最小方块高
+private const val VIS_DIST_MAX = 3.5f      // 预看窗口(拍)
+
+/** 下落音符数据 */
+data class FallNote(val midi: Int, val beat: Double, val duration: Double, val hand: Char)
+
+/** 从 Piece 解析下落音符。treble→'R', bass→'L'。不合并重复音(保留颤音节奏感) */
+fun parseFallNotes(treblePiece: Piece, bassPiece: Piece): List<FallNote> {
+    val out = mutableListOf<FallNote>()
+    // treble = R
+    val trebleStarts = noteStartBeats(treblePiece)
+    treblePiece.treble.forEachIndexed { i, n ->
+        if (n.midi != null) out.add(FallNote(n.midi, trebleStarts[i], durationBeats(n), 'R'))
+    }
+    // bass = L
+    val bassStarts = noteStartBeats(bassPiece)
+    bassPiece.bass.forEachIndexed { i, n ->
+        if (n.midi != null) out.add(FallNote(n.midi, bassStarts[i], durationBeats(n), 'L'))
+    }
+    return out
+}
+
+/**
+ * 瀑布 Canvas 绘制(浮层式:跟随当前乐谱行底,对齐 Web .pa-fall)。
+ * @param currentBeat 当前 beat(音频时钟驱动)
+ * @param fallNotes 下落音符数据(缓存,不每帧重算)
+ * @param range 键盘音域(水平对齐用)
+ * @param whiteW 白键宽(水平对齐用)
+ * @param handFilter 手过滤('B'/'R'/'L')
+ * @param topY 瀑布区上边界在 overlay 内的 y(= 当前行底,动态跟随)
+ * @param hitY 判定线 y(= 键盘顶,overlay 内)
+ */
+@Composable
+fun Waterfall(
+    currentBeat: Float,
+    fallNotes: List<FallNote>,
+    range: KeyRange,
+    whiteW: Float,
+    handFilter: Char,
+    topY: Float,
+    hitY: Float,
+    modifier: Modifier = Modifier,
+) {
+    // 入场动画:纯 opacity(不用 transform,避免坐标读错导致方块区错位,对齐 Web commit c2b5090)
+    val enterAlpha = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        enterAlpha.animateTo(1f, animationSpec = androidx.compose.animation.core.tween(220, easing = androidx.compose.animation.core.LinearOutSlowInEasing))
+    }
+    Canvas(modifier = modifier
+        .fillMaxSize()
+        .graphicsLayer { this.alpha = enterAlpha.value }
+    ) {
+        // 半透明渐变背景(从行底透出谱子,对齐 .pa-fall linear-gradient)
+        if (hitY > topY) {
+            drawRect(
+                brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                    0f to com.musicsheet.tv.ui.theme.FallGrad0,
+                    0.38f to com.musicsheet.tv.ui.theme.FallGrad1,
+                    0.78f to com.musicsheet.tv.ui.theme.FallGrad2,
+                    1f to com.musicsheet.tv.ui.theme.FallGrad3,
+                    startY = topY, endY = hitY,
+                ),
+                topLeft = Offset(0f, topY),
+                size = androidx.compose.ui.geometry.Size(size.width, hitY - topY),
+            )
+        }
+        drawWaterfall(currentBeat.toDouble(), fallNotes, range, whiteW, handFilter, topY, hitY, size.width)
+    }
+}
+
+private fun DrawScope.drawWaterfall(
+    beat: Double, notes: List<FallNote>, range: KeyRange, whiteW: Float,
+    handFilter: Char, topY: Float, hitY: Float, canvasWidth: Float,
+) {
+    val totalKeysW = whiteKeysCount(range) * whiteW
+    val offsetX = (canvasWidth - totalKeysW) / 2f  // 居中对齐键盘
+    val cornerR = 4f
+    // 顶部 40px mask 渐变淡出(对齐 .pa-fall mask-image:transparent 0,#000 40px):
+    // 方块 yTop 接近 topY 时透明度降到 0。maskH = 区域顶 40px 内线性淡入。
+    val maskH = 40f
+
+    for (n in notes) {
+        // 手过滤
+        if (handFilter != 'B' && n.hand != handFilter) continue
+        val dist = (n.beat - beat).toFloat()  // 未来正,过去负
+        // 可见性:dist < VIS_DIST_MAX 且 dist > -max(duration, 0.5)
+        if (dist >= VIS_DIST_MAX) continue
+        if (dist <= -maxOf(n.duration.toFloat(), 0.5f)) continue
+
+        val bh = maxOf(BLOCK_H_MIN, (n.duration * PX_PER_BEAT * BLOCK_H_FACTOR).toFloat())
+        val yTop = hitY - bh - dist * PX_PER_BEAT
+        // 水平位置(与键盘同函数)
+        val x = offsetX + midiToX(n.midi, range, whiteW)
+        val w = noteWidth(n.midi, whiteW)
+        // 不透明度
+        val opacity = if (dist >= 0) {
+            minOf(1f, 1f - dist * 0.13f)  // 未来淡入
+        } else {
+            maxOf(0f, 1f - (-dist / n.duration.toFloat()))  // 过去淡出
+        }
+        // 顶部 mask:方块顶端在 [topY, topY+maskH] 内线性淡入(从乐谱行底冒出)
+        val maskAlpha = if (yTop < topY + maskH) {
+            ((yTop - topY) / maskH).coerceIn(0f, 1f)
+        } else 1f
+        // 命中态
+        val active = dist <= 0 && dist > -n.duration.toFloat()
+        val scale = if (active) 1.04f else 1.0f
+
+        // 画方块(渐变背景 + 圆角 6/6/2/2 + 三重阴影,对齐 waterfall.css .wf-note)
+        val drawW = w * scale
+        val drawX = x - (drawW - w) / 2f
+        val blockColor = if (n.hand == 'R') {
+            androidx.compose.ui.graphics.Brush.verticalGradient(
+                0f to com.musicsheet.tv.ui.theme.HandRightLight.copy(alpha = opacity * maskAlpha),
+                0.65f to com.musicsheet.tv.ui.theme.HandRight.copy(alpha = opacity * maskAlpha),
+                1f to com.musicsheet.tv.ui.theme.HandRightStrong.copy(alpha = opacity * maskAlpha),
+            )
+        } else {
+            androidx.compose.ui.graphics.Brush.verticalGradient(
+                0f to com.musicsheet.tv.ui.theme.HandLeftLight.copy(alpha = opacity * maskAlpha),
+                0.65f to com.musicsheet.tv.ui.theme.HandLeft.copy(alpha = opacity * maskAlpha),
+                1f to com.musicsheet.tv.ui.theme.HandLeftStrong.copy(alpha = opacity * maskAlpha),
+            )
+        }
+        drawWaterfallBlock(
+            x = drawX, yTop = yTop, w = drawW, h = bh,
+            gradient = blockColor,
+            isRight = (n.hand == 'R'),
+            active = active,
+            opacity = opacity * maskAlpha,
+        )
+    }
+}
+
+private fun whiteKeysCount(range: KeyRange): Int {
+    var c = 0
+    for (m in range.low..range.high) if (!isBlack(m)) c++
+    return c
+}
