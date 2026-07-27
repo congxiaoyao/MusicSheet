@@ -111,16 +111,20 @@ fun planSystems(
         //   (对齐 Web :614, tTop = -viewBoxYOffset - jpPad, staff 档 jpPad=0)
         val tTop = -trebleLayout.viewBoxYOffset  // staff 档 visTop = -viewBoxYOffset
         var bassTranslateY = (-tTop + trebleLayout.staffBottom) + staffGapPx - bassLayout.staffTop
-        // #3 数字带 baseline 偏移(含低音加线避让,对齐 Web bandBaselineOffset)
+        // #3 数字带 baseline 偏移(对齐 Web bandBaselineOffset,只避让本谱表符头,紧贴五线下方)
         val trebleBandOff = com.musicsheet.tv.render.jianpu.bandBaselineOffset(treblePiece, trebleLayout)
         val bassBandOff = com.musicsheet.tv.render.jianpu.bandBaselineOffset(bassPiece, bassLayout)
-        // #7 both 档数字带 vs bass 谱表顶防重叠(对齐 Web :628-634):
-        //   treble 数字带底(trebleStaffBotY + bandBaselineOffset + maxDownExtent)
-        //   vs bass 谱表顶(bassTranslateY + bass.staffTop),重叠则下推 bass
+        // #7 both 档 treble 数字带 vs bass 谱表防重叠(修正:bass 顶用「五线上方最高墨迹」含向上连梁/符干,
+        //   而非仅 bass.staffTop) —— bass 高音符的向上连梁会伸进两谱表间空隙,压住 treble 数字带。
+        //   扫描 bass 已渲染 DrawOp 取五线上方最高墨迹,作为 bass 实际顶界参与防重叠,重叠则下推 bass。
+        val bassStaffOps = com.musicsheet.tv.render.staff.renderStaff(
+            com.musicsheet.tv.render.staff.StaffRenderInput(bassPiece, bassLayout, suppressBarLines = true))
+        val bassInkAbove = com.musicsheet.tv.render.jianpu.highestStaffInkAbove(bassStaffOps, bassLayout.staffTop)
         val tBandBottom = (-tTop + trebleLayout.staffBottom + trebleBandOff +
             com.musicsheet.tv.render.jianpu.maxDownExtentForBand(treblePiece))
-        val bassStaffTopAbs = bassTranslateY + bassLayout.staffTop
-        val bandOverlap = tBandBottom + 4.0 - bassStaffTopAbs  // 4px 安全间距
+        // bass 实际顶界 = bass 五线第一线 - 五线上方最高墨迹(连梁/符干)
+        val bassTopAbs = bassTranslateY + bassLayout.staffTop - bassInkAbove
+        val bandOverlap = tBandBottom + 4.0 - bassTopAbs  // 4px 安全间距
         if (bandOverlap > 0) bassTranslateY += bandOverlap
         // 行高 = bassTranslateY + bBot(对齐 Web :716)。bBot = bass.staffBottom + 加线余量(ss*2)
         val totalHeight = bassTranslateY + bassLayout.staffBottom + ss * 2.0

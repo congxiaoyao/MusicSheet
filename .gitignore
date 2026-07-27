@@ -35,3 +35,9 @@ pnpm-debug.log*
 screenshots/
 node_modules/
 .zcode/
+
+# 调试截图(临时)
+*.png
+tv_practice.jpg
+crop_*.png
+dbg_*.png

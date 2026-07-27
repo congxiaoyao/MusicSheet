@@ -14,7 +14,7 @@ import com.musicsheet.tv.render.staff.Layout
 //   ③ 和弦按 midi 升序纵排(高音在上),声部间留 BAND_VOICE_GAP;
 //   ④ baseline 位置由调用方传(= trebleLayout.staffBottom + bandBaselineOffset,含低音加线避让)。
 
-private const val BAND_SCALE = 0.7
+private const val BAND_SCALE = 0.58                          // #3 数字带整体缩放(0.7→0.58,数字更小,避免连梁避让下推后撑大 system 间距)
 private const val BAND_DIGIT_FS = 26.0 * BAND_SCALE           // 数字字号
 private const val BAND_DIGIT_HEIGHT = BAND_DIGIT_FS * 0.72    // 数字字形高(baseline→顶)
 private const val BAND_DIGIT_DESCEND = BAND_DIGIT_FS * 0.18   // 数字下伸余量(baseline→底)
@@ -122,19 +122,68 @@ fun renderDigitBand(piece: Piece, layout: Layout, bandBaseline: Double): List<Dr
 }
 
 /**
- * 数字带 baseline 相对 staffBottom 的下偏移(对齐 Web bandBaselineOffset :555-561)。
- * 含低音加线避让:有下加线音符时,数字带下移避免压住符头。
+ * 数字带 baseline 相对 staffBottom 的下偏移(在 Web bandBaselineOffset :555-561 基础上增强连梁避让)。
+ * 含低音加线避让 + 连梁/符干避让:
  *   tight = DIGIT_TIGHT_GAP(6) + maxUpExtent(数字顶贴 staffBottom+6)
- *   avoid = lowestHeadOffset(最低符头下伸) + headInkHalf(0.6ss) + AVOID_GAP(1.0ss) + maxUpExtent
- *   return max(tight, avoid)
+ *   avoidHead = lowestHeadOffset(最低符头下伸) + headInkHalf(0.6ss) + AVOID_GAP(1.0ss) + maxUpExtent
+ *   avoidBeam = lowestInkBelow(连梁/符干最低下伸) + BEAM_GAP(0.5ss) + maxUpExtent
+ *   return max(tight, avoidHead, avoidBeam)
+ *
+ * @param lowestInkBelow 五线谱已渲染墨迹相对 staffBottom 的最低下伸(px,正值,含连梁/符干)。
+ *   由调用方扫描 renderStaff 产出的 DrawOp 传入(见 lowestStaffInkBelow);0 表示不做连梁避让。
+ *   Web 端 bandBaselineOffset 只避让符头未避让连梁,导致连梁压数字带;此处补齐(Android 增强)。
  */
-fun bandBaselineOffset(piece: Piece, layout: Layout): Double {
+fun bandBaselineOffset(piece: Piece, layout: Layout, lowestInkBelow: Double = 0.0): Double {
     val ss = layout.staffSpace
     val tight = 6.0 + maxUpExtentOf(piece)
     val headInkHalf = 0.6 * ss
     val avoidGap = 1.0 * ss
-    val avoid = lowestHeadOffset(piece, layout) + headInkHalf + avoidGap + maxUpExtentOf(piece)
-    return maxOf(tight, avoid)
+    val avoidHead = lowestHeadOffset(piece, layout) + headInkHalf + avoidGap + maxUpExtentOf(piece)
+    // 连梁/符干避让:数字顶(baseline - maxUpExtent)落在最低墨迹之下 + 半格空隙
+    val beamGap = 0.5 * ss
+    val avoidBeam = if (lowestInkBelow > 0.0) lowestInkBelow + beamGap + maxUpExtentOf(piece) else 0.0
+    return maxOf(tight, avoidHead, avoidBeam)
+}
+
+/**
+ * 扫描已渲染的五线谱 DrawOp,求相对 staffBottom 的最低墨迹下伸(仅取 staffBottom 下方,正值)。
+ * 主要用于捕获「向下符干 + 连梁」在五线下方的延伸(原 bandBaselineOffset 只看符头,漏了连梁)。
+ * 忽略贯穿全谱的五线本身(Line 的水平线 y1==y2 且落在 staffBottom 及以上不计;下加线不影响连梁判断)。
+ */
+fun lowestStaffInkBelow(ops: List<DrawOp>, staffBottom: Double): Double {
+    var maxBelow = 0.0
+    for (op in ops) {
+        val bottom = when (op) {
+            is DrawOp.Rect -> op.y + op.h          // 符干/连梁矩形
+            is DrawOp.Polygon -> op.points.maxOf { it.second }
+            is DrawOp.Line -> maxOf(op.y1, op.y2)  // 加线等
+            else -> continue                        // Glyph(符头/谱号)、Text、Circle 不计:符头已由 lowestHeadOffset 处理
+        }
+        val below = bottom - staffBottom
+        if (below > maxBelow) maxBelow = below
+    }
+    return maxBelow
+}
+
+/**
+ * 扫描已渲染的五线谱 DrawOp,求相对 staffTop 的最高墨迹上伸(仅取 staffTop 上方,正值)。
+ * 用于捕获「向上符干 + 连梁」在五线上方的延伸(bass 谱表高音符的向上连梁伸进两谱表间空隙,
+ * 会与 treble 数字带重叠)。忽略贯穿全谱的水平五线本身。
+ * @return bass 五线第一线上方最高墨迹的上伸量(px,正值);无则 0。
+ */
+fun highestStaffInkAbove(ops: List<DrawOp>, staffTop: Double): Double {
+    var maxAbove = 0.0
+    for (op in ops) {
+        val top = when (op) {
+            is DrawOp.Rect -> op.y                 // 符干/连梁矩形顶
+            is DrawOp.Polygon -> op.points.minOf { it.second }
+            is DrawOp.Line -> minOf(op.y1, op.y2)  // 加线等
+            else -> continue                        // Glyph/Text/Circle 不计
+        }
+        val above = staffTop - top                  // top < staffTop → above > 0
+        if (above > maxAbove) maxAbove = above
+    }
+    return maxAbove
 }
 
 /**

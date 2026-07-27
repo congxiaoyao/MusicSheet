@@ -7,6 +7,14 @@ package com.musicsheet.tv.ui.practice.coords
 /** 白键音级集合(pitch class,C=0)。C D E F G A B */
 private val WHITE_PCS = setOf(0, 2, 4, 5, 7, 9, 11)
 
+/**
+ * 【调试】方块/琴键像素对齐辅助开关。
+ * true 时:键盘在每个白键中心画品红竖线,Waterfall 在同坐标画青色竖线。
+ * 截图后像素比对「键盘中心线(品红) / 方块中心线(青) / 方块实体」三者是否重合,
+ * 精确定位水平偏移来源。定位并修正后改回 false。
+ */
+const val DEBUG_ALIGN = false
+
 /** 键盘音域范围(low/high 均为 MIDI 音符号,含两端) */
 data class KeyRange(val low: Int, val high: Int)
 
@@ -58,40 +66,23 @@ fun rangeWidth(range: KeyRange, whiteW: Float): Float = whiteKeys(range).size * 
 
 /**
  * 根据曲谱音符自动算键盘音域。
- * 移植自 keyboard.ts computeAutoRange:treble+bass 白键范围并集,居中 C4(MIDI 60)。
+ * 严格移植自 keyboard.ts whiteKeyRange:以 CENTER_C(60) 为中心,MIN_WING=7 下限,
+ * 按 ceil((maxMidi-60)/1.75)+1 / ceil((60-minMidi)/1.75)+1 非对称需求取最大 wing(对称展开),
+ * 首尾白键 = whiteKeyOffset(60, ∓wing)。这样键盘 range 与 Web 完全一致,
+ * 且方块 midiToX 依赖同一 range,保证键盘/方块对齐基准与 Web 相同。
  */
 fun computeAutoRange(midiNotes: Collection<Int>): KeyRange {
-    if (midiNotes.isEmpty()) {
-        // 默认 C3-C6(24 白键,覆盖常见曲谱)
-        return KeyRange(48, 84)
+    val minWing = 7
+    var needAbove = minWing
+    var needBelow = minWing
+    if (midiNotes.isNotEmpty()) {
+        val maxMidi = midiNotes.max()
+        val minMidi = midiNotes.min()
+        needAbove = maxOf(needAbove, kotlin.math.ceil((maxMidi - CENTER_C) / 1.75).toInt() + 1)
+        needBelow = maxOf(needBelow, kotlin.math.ceil((CENTER_C - minMidi) / 1.75).toInt() + 1)
     }
-    val whiteNotes = midiNotes.filter { isWhite(it) }
-    val blacks = midiNotes.filter { isBlack(it) }
-    // 黑键的左侧白键也要纳入
-    val allWhiteMidi = (whiteNotes + blacks.map { it - 1 }).toSet()
-    val minWhite = allWhiteMidi.min()
-    val maxWhite = allWhiteMidi.max()
-    // 以 C4(60)为中心对称扩展,clamp [21,108]
-    val center = 60
-    var low = minWhite
-    var high = maxWhite
-    // 对称扩展到 center 两侧
-    val below = center - low
-    val above = high - center
-    val span = maxOf(below, above)
-    // 对齐到白键边界(C 系列)
-    low = alignToWhite(center - span)
-    high = alignToWhite(center + span)
-    // clamp 到 MIDI 范围
-    low = low.coerceIn(21, 96)
-    high = high.coerceIn(36, 108)
-    if (low > high) low = high - 12
+    val wing = maxOf(needAbove, needBelow)
+    val low = whiteKeyOffset(CENTER_C, -wing)
+    val high = whiteKeyOffset(CENTER_C, wing)
     return KeyRange(low, high)
-}
-
-/** 把 midi 对齐到最近的 ≤ 自身的白键 */
-private fun alignToWhite(midi: Int): Int {
-    var m = midi
-    while (!isWhite(m) && m > 0) m--
-    return m
 }

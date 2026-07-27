@@ -18,9 +18,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -68,6 +71,9 @@ data class ScoreSheetLayout(
     val systemLineOps: List<List<DrawOp>>, // 每个系统的贯穿竖线(跨 treble顶→bass底,对齐 Web systemLines)
     val onsets: List<SysOnsets>,          // 预计算的 onset 查找表(每系统一个,避免每帧重算)
     val width: Double,
+    // #4 大括号/终止线裁切修复:横向 viewBox 左界(= minVisibleX - outerPad,对齐 Web renderScore)。
+    //   所有绘制 x 平移 -viewBoxX*scale(替代旧的固定 bracePadPx),使左侧大括号与右侧终止线都在可见区内。
+    val viewBoxX: Double = 0.0,
 )
 
 @Composable
@@ -97,14 +103,22 @@ fun ScoreSheet(
         modifier = modifier
             .width(lineWidthDp)
             .height(with(density) { displayHeight.toInt().toDp() })
-            .shadow(18.dp, RoundedCornerShape(8.dp))
-            .clip(RoundedCornerShape(8.dp))
-            .border(width = 1.dp, color = com.musicsheet.tv.ui.theme.ScoreAreaBorder, shape = RoundedCornerShape(8.dp))
-            .background(ScorePaper),
+            // Web .pa-score-area:无圆角矩形 + 柔和大扩散投影(0 18px 70px rgba(24,32,48,.07)) + 仅左右 1px 边框 + 背景 #fbfcfe
+            .shadow(22.dp, RectangleShape, clip = false, ambientColor = Color(0xFF182030), spotColor = Color(0xFF182030))
+            .background(com.musicsheet.tv.ui.theme.ScoreAreaBg)
+            .drawBehind {
+                // 仅左右两条 1dp 竖边框(不画上下),对齐 Web border-left/right: 1px rgba(220,225,234,.7)
+                val bw = 1.dp.toPx()
+                val bc = com.musicsheet.tv.ui.theme.ScoreAreaBorder
+                drawRect(color = bc, topLeft = Offset(0f, 0f), size = Size(bw, size.height))
+                drawRect(color = bc, topLeft = Offset(size.width - bw, 0f), size = Size(bw, size.height))
+            },
     ) {
         val phScale = if (layout.width > 0) (lineWidthPx / layout.width).toFloat() else 1f
         val ss = layout.systems.firstOrNull()?.trebleLayout?.staffSpace ?: 11.5
-        val bracePadPx = (ss * 1.5 * phScale).toFloat()
+        // #4 横向平移量 = -viewBoxX * scale(对齐 Web viewBox 左界平移),替代旧固定 ss*1.5,
+        //   使左侧大括号墨迹(负坐标)与右侧终止线都进入可见区。
+        val bracePadPx = (-layout.viewBoxX * phScale).toFloat()
         val targetPlayhead = remember { PlayheadState() }
 
         // ★ 分段 ImageBitmap 缓存:每个 system 一张,LRU 回收远离视口的。
@@ -350,10 +364,14 @@ private fun recordOneSystemToCanvas(
         drawStaffOpsToCanvas(canvas, layout.bassOps[i], scale, bracePadPx, bassOffY, 1f)
     }
     if (mode == ScoreMode.BOTH && i < layout.jianpuOps.size) {
-        val tBandOffY = ((sys.yTop + sys.trebleLayout.staffBottom + sys.trebleBandBaselineOffset) * scale).toFloat()
+        // #2 修复数字带纵向错位:renderDigitBand 生成时 baseline 已含 staffBottom+bandBaselineOffset
+        //   (见 computeSheetLayout),ops 内部 y 已是与五线谱同一坐标系的绝对值。
+        //   故绘制 offsetY 必须与对应五线谱 ops 一致(treble=yTop+viewBoxYOffset,bass=yTop+bassTranslateY),
+        //   不能再叠加 staffBottom+bandBaselineOffset,否则双重累加把数字带推到下一行位置。
+        val tBandOffY = ((sys.yTop + sys.trebleLayout.viewBoxYOffset) * scale).toFloat()
         drawStaffOpsToCanvas(canvas, layout.jianpuOps[i], scale, bracePadPx, tBandOffY, 1f)
         if (i < layout.bassJianpuOps.size) {
-            val bBandOffY = ((sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom + sys.bassBandBaselineOffset) * scale).toFloat()
+            val bBandOffY = ((sys.yTop + sys.bassTranslateY) * scale).toFloat()
             drawStaffOpsToCanvas(canvas, layout.bassJianpuOps[i], scale, bracePadPx, bBandOffY, 1f)
         }
     } else if (mode == ScoreMode.JIANPU) {
@@ -543,8 +561,31 @@ fun computeSheetLayout(score: Score, lineWidth: Double): ScoreSheetLayout {
     // #6 totalHeight +16 顶部留白(对齐 Web score-sheet.ts:813: totalHeight = cumY - SYSTEM_GAP + 16)
     val totalHeight = if (systems.isEmpty()) 0.0 else
         systems.last().yTop + systems.last().height + 16.0
-    val width = systems.firstOrNull()?.trebleLayout?.width ?: lineWidth
-    return ScoreSheetLayout(systems, totalHeight, trebleOps, bassOps, jianpuOps, bassJianpuOps, braceOps, systemLineOps, onsets, width)
+    // #4 横向可见边界建模(对齐 Web renderScore :780-787):
+    //   minVisibleX = 各系统 brace 墨迹左界最小值;maxVisibleX = 终止线右界(contentRight);
+    //   outerPad = maxStaffSpace × 5.0;viewBoxX = minVisibleX - outerPad;
+    //   totalWidth = maxVisibleX + outerPad - viewBoxX。绘制时所有 x 平移 -viewBoxX*scale。
+    var minVisibleX = Double.MAX_VALUE
+    var maxVisibleX = 0.0
+    var maxStaffSpace = 0.0
+    for (sys in systems) {
+        val lay = sys.trebleLayout
+        val ss = lay.staffSpace
+        if (ss > maxStaffSpace) maxStaffSpace = ss
+        // brace 墨迹左界 = (staffLeftX - braceHalfW - ss) - braceHalfW(对齐 Web renderBrace minX)
+        val topY = sys.yTop + lay.viewBoxYOffset + lay.staffTop
+        val botY = sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom
+        val fs = (botY - topY) * 1.02
+        val braceHalfW = 0.084 * fs / 2.0
+        val braceMinX = lay.staffLeftX - braceHalfW - ss - braceHalfW
+        if (braceMinX < minVisibleX) minVisibleX = braceMinX
+        if (lay.contentRight > maxVisibleX) maxVisibleX = lay.contentRight
+    }
+    if (systems.isEmpty()) { minVisibleX = 0.0; maxVisibleX = lineWidth }
+    val outerPad = maxStaffSpace * 5.0
+    val viewBoxX = minVisibleX - outerPad
+    val totalWidth = maxOf(1.0, maxVisibleX + outerPad - viewBoxX)
+    return ScoreSheetLayout(systems, totalHeight, trebleOps, bassOps, jianpuOps, bassJianpuOps, braceOps, systemLineOps, onsets, totalWidth, viewBoxX)
 }
 
 /**

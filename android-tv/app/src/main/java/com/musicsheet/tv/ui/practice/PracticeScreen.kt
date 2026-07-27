@@ -212,8 +212,15 @@ fun PracticeScreen(
                         val layoutWidth = sheetLayout.width.toFloat().coerceAtLeast(1f)
                         val displayWidthPx = with(density) { lineWidthDp.toPx() }
                         val scale = displayWidthPx / layoutWidth
-                        val topPadPx = with(density) { 16.dp.toPx() }     // 谱表列顶部 padding
-                        val currentTopPadPx = with(density) { 90.dp.toPx() }  // 提词器锁定带(对齐 CURRENT_TOP_PAD=90)
+                        // #2/#5 顶部零间距 + 换行锚定一致性:
+                        //   #2 卡片紧贴视口顶(topPad=0),顶部阴影落在 y<0 被 verticalScroll 裁掉 → 看不到顶部阴影,无多余间距。
+                        //   #5 换行后各行五线位置与首行一致 —— 滚动锚定值 currentTopPad 由「首行 scroll=0 时
+                        //      五线第一线的实际视口位置」反推(= topPad + staffTopInSys*scale),topPad=0 时即 staffTopInSys*scale。
+                        val topPadDp = 0.dp
+                        val topPadPx = with(density) { topPadDp.toPx() }
+                        val staffTopInSys = if (sheetLayout.systems.isNotEmpty())
+                            (sheetLayout.systems[0].staffTopY - sheetLayout.systems[0].yTop) else 0.0
+                        val currentTopPadPx = topPadPx + (staffTopInSys * scale).toFloat()  // 换行锚定=首行五线位置
                         // 换行才滚:仅当系统变化时滚动到 staffTopY 锚定(目标 = topPad + staffTopY*scale - currentTopPad)
                         LaunchedEffect(curSysIdx, sheetLayout) {
                             val tgt = com.musicsheet.tv.ui.practice.coords.computeTeleprompterScrollTarget(
@@ -254,7 +261,7 @@ fun PracticeScreen(
                                 .align(Alignment.TopCenter)
                                 .fillMaxSize()
                                 .verticalScroll(scrollState)
-                                .padding(top = 16.dp, bottom = 160.dp),
+                                .padding(top = topPadDp, bottom = 160.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             ScoreSheet(
@@ -328,6 +335,8 @@ fun PracticeScreen(
                             handFilter = handFilterChar,
                             topY = fallTopPx,
                             hitY = keyboardTopPx,
+                            fingering = state.fingering,
+                            key = score.meta.key,
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .fillMaxSize(),

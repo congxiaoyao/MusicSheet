@@ -17,6 +17,9 @@ import com.musicsheet.tv.ui.practice.coords.KeyRange
 import com.musicsheet.tv.ui.practice.coords.isBlack
 import com.musicsheet.tv.ui.practice.coords.midiToX
 import com.musicsheet.tv.ui.practice.coords.noteWidth
+import com.musicsheet.tv.ui.practice.coords.highlightMidi
+import com.musicsheet.tv.ui.practice.coords.FingeringMode
+import com.musicsheet.tv.core.model.KeySig
 
 // 瀑布(下落音符)—— 移植自 Web waterfall.ts
 // ★性能关键:单 Canvas drawBehind 直绘,每帧遍历所有 FallNote 重算位置,不用 N 个 Composable。
@@ -28,8 +31,8 @@ private const val BLOCK_H_FACTOR = 1.0f    // 方块高 = duration × PX_PER_BEA
 private const val BLOCK_H_MIN = 20f        // 最小方块高
 private const val VIS_DIST_MAX = 3.5f      // 预看窗口(拍)
 
-/** 下落音符数据 */
-data class FallNote(val midi: Int, val beat: Double, val duration: Double, val hand: Char)
+/** 下落音符数据。note 保留原始音符(含 accidental),供 cfixed 指法 highlightMidi 映射用 */
+data class FallNote(val midi: Int, val beat: Double, val duration: Double, val hand: Char, val note: Note)
 
 /** 从 Piece 解析下落音符。treble→'R', bass→'L'。不合并重复音(保留颤音节奏感) */
 fun parseFallNotes(treblePiece: Piece, bassPiece: Piece): List<FallNote> {
@@ -37,12 +40,12 @@ fun parseFallNotes(treblePiece: Piece, bassPiece: Piece): List<FallNote> {
     // treble = R
     val trebleStarts = noteStartBeats(treblePiece)
     treblePiece.treble.forEachIndexed { i, n ->
-        if (n.midi != null) out.add(FallNote(n.midi, trebleStarts[i], durationBeats(n), 'R'))
+        if (n.midi != null) out.add(FallNote(n.midi, trebleStarts[i], durationBeats(n), 'R', n))
     }
     // bass = L
     val bassStarts = noteStartBeats(bassPiece)
     bassPiece.bass.forEachIndexed { i, n ->
-        if (n.midi != null) out.add(FallNote(n.midi, bassStarts[i], durationBeats(n), 'L'))
+        if (n.midi != null) out.add(FallNote(n.midi, bassStarts[i], durationBeats(n), 'L', n))
     }
     return out
 }
@@ -66,6 +69,8 @@ fun Waterfall(
     handFilter: Char,
     topY: Float,
     hitY: Float,
+    fingering: FingeringMode,
+    key: KeySig,
     modifier: Modifier = Modifier,
 ) {
     // 入场动画:纯 opacity(不用 transform,避免坐标读错导致方块区错位,对齐 Web commit c2b5090)
@@ -91,7 +96,7 @@ fun Waterfall(
                 size = androidx.compose.ui.geometry.Size(size.width, hitY - topY),
             )
         }
-        drawWaterfall(currentBeat.toDouble(), fallNotes, range, whiteW, handFilter, topY, hitY, size.width)
+        drawWaterfall(currentBeat.toDouble(), fallNotes, range, whiteW, handFilter, topY, hitY, size.width, fingering, key)
     }
 }
 
@@ -112,6 +117,7 @@ internal val LeftBlockBrush = androidx.compose.ui.graphics.Brush.verticalGradien
 private fun DrawScope.drawWaterfall(
     beat: Double, notes: List<FallNote>, range: KeyRange, whiteW: Float,
     handFilter: Char, topY: Float, hitY: Float, canvasWidth: Float,
+    fingering: FingeringMode, key: KeySig,
 ) {
     val totalKeysW = whiteKeysCount(range) * whiteW
     val offsetX = (canvasWidth - totalKeysW) / 2f  // 居中对齐键盘
@@ -130,9 +136,12 @@ private fun DrawScope.drawWaterfall(
 
         val bh = maxOf(BLOCK_H_MIN, (n.duration * PX_PER_BEAT * BLOCK_H_FACTOR).toFloat())
         val yTop = hitY - bh - dist * PX_PER_BEAT
+        // 指法映射:cfixed(移调)时把真实 midi 经 highlightMidi 映射到 C 调白键位置。
+        // 与键盘高亮同套映射(PracticeScreen activeKeys 也走 highlightMidi),保证方块与琴键落点一致。
+        val dispMidi = highlightMidi(n.note, key, fingering) ?: n.midi
         // 水平位置(与键盘同函数)
-        val x = offsetX + midiToX(n.midi, range, whiteW)
-        val w = noteWidth(n.midi, whiteW)
+        val x = offsetX + midiToX(dispMidi, range, whiteW)
+        val w = noteWidth(dispMidi, whiteW)
         // 不透明度
         val opacity = if (dist >= 0) {
             minOf(1f, 1f - dist * 0.13f)  // 未来淡入
@@ -148,8 +157,10 @@ private fun DrawScope.drawWaterfall(
         val scale = if (active) 1.04f else 1.0f
 
         // 画方块(渐变背景 + 圆角 6/6/2/2 + 三重阴影,对齐 waterfall.css .wf-note)
+        // x 是白键/黑键中心(offsetX+midiToX),drawWaterfallBlock 的 x 是左上角,故需 -drawW/2 居中。
+        // (原实现只减 (drawW-w)/2 补偿缩放,漏了中心→左边缘的 -w/2,导致方块整体右移半个键宽)
         val drawW = w * scale
-        val drawX = x - (drawW - w) / 2f
+        val drawX = x - drawW / 2f
         // 用预缓存常量 Brush(R/L 各 1),alpha 由 drawWaterfallBlock 内部 drawRoundRect(alpha=) 设。
         drawWaterfallBlock(
             x = drawX, yTop = yTop, w = drawW, h = bh,

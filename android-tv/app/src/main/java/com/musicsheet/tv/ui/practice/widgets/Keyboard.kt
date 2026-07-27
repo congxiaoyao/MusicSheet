@@ -226,7 +226,7 @@ private fun recordStaticKeyboardToCanvas(
             keyboardFillPaint.solidColor(android.graphics.Color.argb(102, 0x4F, 0x78, 0xC9))
             canvas.drawCircle(x + whiteW / 2f, height - 12f, 3f, keyboardFillPaint)
         }
-        drawKeyLabelToCanvas(canvas, midi, x + whiteW / 2f, height, labels, key)
+        drawKeyLabelToCanvas(canvas, midi, x + whiteW / 2f, height, whiteW, labels, key)
     }
 
     // ── 黑键(基础态)──复用 drawBlackKeysBaseToCanvas
@@ -260,17 +260,28 @@ private fun drawBlackKeysBaseToCanvas(
     }
 }
 
+/** 白键音名(pc → name)。对齐 Web NAMES_SHARP 的白键项(keyboard.ts midiName)。 */
+private val WHITE_NAME: Map<Int, String> = mapOf(
+    0 to "C", 2 to "D", 4 to "E", 5 to "F", 7 to "G", 9 to "A", 11 to "B",
+)
+
+/** 标签字号随键宽缩放(对齐 Web CSS 字号 ~键宽的 0.28)。clamp [9,16]。 */
+private fun labelTextSize(whiteW: Float): Float = (whiteW * 0.28f).coerceIn(9f, 16f)
+
 /** 原生 Canvas 版的 drawKeyLabel(只标基础态,用 dim paint)。 */
 private fun drawKeyLabelToCanvas(
-    canvas: android.graphics.Canvas, midi: Int, cx: Float, height: Float,
+    canvas: android.graphics.Canvas, midi: Int, cx: Float, height: Float, whiteW: Float,
     labels: KeyLabels, key: KeySig,
 ) {
     if (labels == KeyLabels.NONE) return
     val pc = midi % 12
     val octave = midi / 12 - 1
+    labelPaintDim.textSize = labelTextSize(whiteW)  // 字号随键宽动态
     when (labels) {
         KeyLabels.NAME -> {
-            if (pc == 0) canvas.drawText("C$octave", cx, height - 4f, labelPaintDim)
+            // 对齐 Web:每个白键都标 name+octave(如 C4/D4/E4…),非只标 C
+            val nm = WHITE_NAME[pc]
+            if (nm != null) canvas.drawText("$nm$octave", cx, height - 4f, labelPaintDim)
         }
         KeyLabels.OCTAVE -> {
             if (pc == 0 && (midi == 60 || midi == 72)) canvas.drawText("C$octave", cx, height - 4f, labelPaintDim)
