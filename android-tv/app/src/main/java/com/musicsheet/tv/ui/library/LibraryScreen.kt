@@ -154,28 +154,45 @@ fun LibraryScreen(
 @Composable
 private fun SearchBox(query: String, onQueryChange: (String) -> Unit) {
     var text by remember(query) { mutableStateOf(query) }
+    // ★ Android TV:搜索框默认不进入输入态(避免进入页面时自动拉起软键盘)。
+    //   遥控器聚焦到搜索框后,按确认键(DPad center)才打开输入模式;失焦自动退出输入模式。
+    var editing by remember { mutableStateOf(false) }
     Box(
         modifier = Modifier
             .width(240.dp)
             .clip(RoundedCornerShape(20.dp))
-            .background(Color(0xFF22262F))
-            .border(1.dp, Color(0xFF2D3139), RoundedCornerShape(20.dp)),
+            .background(if (editing) Color(0xFF2D3139) else Color(0xFF22262F))
+            .border(1.dp, if (editing) Accent else Color(0xFF2D3139), RoundedCornerShape(20.dp))
+            .onFocusChanged { if (!it.hasFocus) editing = false }
+            // ★ focusable + clickable:TV 上聚焦后按确认(DPad center)触发 onClick → 进入输入模式。
+            //   避免进入页面时焦点落到 TextField 自动拉起软键盘。
+            .focusable()
+            .clickable { editing = true },
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Default.Search, contentDescription = "搜索", tint = Color.Gray)
+            Icon(Icons.Default.Search, contentDescription = "搜索", tint = if (editing) Accent else Color.Gray)
             Spacer(Modifier.size(8.dp))
-            BasicTextField(
-                value = text,
-                onValueChange = { text = it; onQueryChange(it) },
-                textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
-                singleLine = true,
-                cursorBrush = SolidColor(Accent),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { }),
-            )
+            // 非编辑态显示当前查询文本(纯展示);编辑态才放可输入的 BasicTextField
+            if (editing) {
+                BasicTextField(
+                    value = text,
+                    onValueChange = { text = it; onQueryChange(it) },
+                    textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
+                    singleLine = true,
+                    cursorBrush = SolidColor(Accent),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { }),
+                )
+            } else {
+                Text(
+                    if (text.isNotEmpty()) text else "搜索...",
+                    color = if (text.isNotEmpty()) Color.White else Color.Gray,
+                    fontSize = 16.sp,
+                )
+            }
         }
     }
 }

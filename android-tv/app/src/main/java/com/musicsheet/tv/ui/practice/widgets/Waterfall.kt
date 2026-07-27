@@ -95,6 +95,20 @@ fun Waterfall(
     }
 }
 
+// R/L 瀑布方块渐变 Brush 常量(无 alpha——alpha 由 drawRoundRect 的 alpha 参数按方块独立设,
+// 替代原每帧每方块 new Brush.verticalGradient(含 3 个 Color.copy(alpha)))。
+// 颜色三元组对齐 Theme/Color.kt:HandRight/Light/Strong,stop 位置固定 0/0.65/1。
+internal val RightBlockBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
+    0f to com.musicsheet.tv.ui.theme.HandRightLight,
+    0.65f to com.musicsheet.tv.ui.theme.HandRight,
+    1f to com.musicsheet.tv.ui.theme.HandRightStrong,
+)
+internal val LeftBlockBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
+    0f to com.musicsheet.tv.ui.theme.HandLeftLight,
+    0.65f to com.musicsheet.tv.ui.theme.HandLeft,
+    1f to com.musicsheet.tv.ui.theme.HandLeftStrong,
+)
+
 private fun DrawScope.drawWaterfall(
     beat: Double, notes: List<FallNote>, range: KeyRange, whiteW: Float,
     handFilter: Char, topY: Float, hitY: Float, canvasWidth: Float,
@@ -136,22 +150,9 @@ private fun DrawScope.drawWaterfall(
         // 画方块(渐变背景 + 圆角 6/6/2/2 + 三重阴影,对齐 waterfall.css .wf-note)
         val drawW = w * scale
         val drawX = x - (drawW - w) / 2f
-        val blockColor = if (n.hand == 'R') {
-            androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.HandRightLight.copy(alpha = opacity * maskAlpha),
-                0.65f to com.musicsheet.tv.ui.theme.HandRight.copy(alpha = opacity * maskAlpha),
-                1f to com.musicsheet.tv.ui.theme.HandRightStrong.copy(alpha = opacity * maskAlpha),
-            )
-        } else {
-            androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.HandLeftLight.copy(alpha = opacity * maskAlpha),
-                0.65f to com.musicsheet.tv.ui.theme.HandLeft.copy(alpha = opacity * maskAlpha),
-                1f to com.musicsheet.tv.ui.theme.HandLeftStrong.copy(alpha = opacity * maskAlpha),
-            )
-        }
+        // 用预缓存常量 Brush(R/L 各 1),alpha 由 drawWaterfallBlock 内部 drawRoundRect(alpha=) 设。
         drawWaterfallBlock(
             x = drawX, yTop = yTop, w = drawW, h = bh,
-            gradient = blockColor,
             isRight = (n.hand == 'R'),
             active = active,
             opacity = opacity * maskAlpha,

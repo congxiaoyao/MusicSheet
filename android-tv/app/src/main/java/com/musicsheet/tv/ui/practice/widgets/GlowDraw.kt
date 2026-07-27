@@ -53,10 +53,10 @@ private const val KB_BOT_STRIP_H = 5f             // inset 0 -5px 0
 private const val KB_BOT_STRIP_ALPHA_R = 0.48f    // rgba(134,177,232,.48)
 private const val KB_BOT_STRIP_ALPHA_L = 0.40f    // rgba(232,159,130,.4)
 // 基础键(非高亮)inset
-private const val KW_BASE_BOT_ALPHA = 0.045f      // inset 0 -4px 0 rgba(16,24,40,.045)
-private const val KB_BASE_BOT_ALPHA = 0.32f       // inset 0 -4px 0 rgba(0,0,0,.32)
-private const val KB_BASE_DROP_BLUR = 5f          // 0 3px 5px rgba(0,0,0,.23)
-private const val KB_BASE_DROP_DY = 3f
+internal const val KW_BASE_BOT_ALPHA = 0.045f      // inset 0 -4px 0 rgba(16,24,40,.045)
+internal const val KB_BASE_BOT_ALPHA = 0.32f       // inset 0 -4px 0 rgba(0,0,0,.32)
+internal const val KB_BASE_DROP_BLUR = 5f          // 0 3px 5px rgba(0,0,0,.23)
+internal const val KB_BASE_DROP_DY = 3f
 
 /**
  * 手画外投影(替代 setShadowLayer——后者在硬件加速 Canvas 上被丢弃)。
@@ -96,7 +96,6 @@ internal fun DrawScope.drawDropShadow(
  */
 fun DrawScope.drawWaterfallBlock(
     x: Float, yTop: Float, w: Float, h: Float,
-    gradient: Brush,
     isRight: Boolean, active: Boolean, opacity: Float,
 ) {
     val cornerR = androidx.compose.ui.geometry.CornerRadius(6f, 2f)
@@ -104,6 +103,8 @@ fun DrawScope.drawWaterfallBlock(
         else com.musicsheet.tv.ui.theme.HandLeftStrong
     val baseColor = if (isRight) com.musicsheet.tv.ui.theme.HandRight
         else com.musicsheet.tv.ui.theme.HandLeft
+    // 用预缓存常量 Brush(R/L 各 1),避免每帧每方块 new Brush.verticalGradient。
+    val gradient = if (isRight) RightBlockBrush else LeftBlockBrush
 
     // ① outer drop 投影(手画多层圆角矩形,替代 setShadowLayer——硬件加速下后者被丢弃)
     val dropBlur = if (active) WF_ACTIVE_DROP_BLUR else WF_DROP_BLUR
@@ -113,12 +114,13 @@ fun DrawScope.drawWaterfallBlock(
     } else WF_DROP_ALPHA * opacity
     drawDropShadow(x, yTop, w, h, strongColor, dropBlur, dropDy, dropAlpha, layers = 2)
 
-    // 渐变主体(含 opacity)
+    // 渐变主体(alpha 由 drawRoundRect 的 alpha 参数设,替代原 Brush 内烘焙 alpha)
     drawRoundRect(
         brush = gradient,
         topLeft = Offset(x, yTop),
         size = Size(w, h),
         cornerRadius = cornerR,
+        alpha = opacity,
     )
 
     // ② inset 顶亮边 inset 0 1px 0 rgba(255,255,255,.24):rect 顶端 1px 白边

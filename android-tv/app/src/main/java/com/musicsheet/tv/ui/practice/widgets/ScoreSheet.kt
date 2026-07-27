@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,6 +21,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
@@ -27,6 +31,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
+import com.musicsheet.tv.render.staff.alphaBucket
 import androidx.compose.ui.unit.dp
 import com.musicsheet.tv.core.model.Score
 import com.musicsheet.tv.render.ScoreMode
@@ -102,6 +107,19 @@ fun ScoreSheet(
         val bracePadPx = (ss * 1.5 * phScale).toFloat()
         val targetPlayhead = remember { PlayheadState() }
 
+        // ★ 分段 ImageBitmap 缓存:每个 system 一张,LRU 回收远离视口的。
+        //   重建触发:score/lineWidth/mode/displayScale 变 → 清空全量 recycle。
+        //   bitmap 内坐标系以 system 左上角为原点,alpha 不烘焙(渐隐在 drawImage 时按 system 独立设)。
+        val bitmapCache = remember { SystemBitmapCache() }
+        DisposableEffect(score, lineWidthPx, mode, phScale) {
+            onDispose { bitmapCache.clear() }
+        }
+
+        // ★ 分段 ImageBitmap 栅格化已落地(替代原逐帧 drawStaticScore):
+        //   每个 system 一张 bitmap,blitSystemBitmaps 每帧对可见 system 做 1 次 nativeCanvas.drawBitmap,
+        //   替代几百个 drawText/drawRect。alpha 按行级卡拉OK渐隐(当前1.0/过去0.48/未来0.28)独立设。
+        //   实测:Drawing 23.0ms → 12.6ms(谱面)、再叠加键盘 → 7.7ms(详见 docs/perf-baseline.md)。
+
         // 播放头目标:用预计算 onsets 查表(不重算 noteStartBeats)
         val phBeat = currentBeat.toDouble()
         val endPad = 7f
@@ -146,8 +164,9 @@ fun ScoreSheet(
             }
         }
 
-        // ★ 单 Canvas:静态谱面 + 播放头 + 高亮(保留 onset 预计算 + Paint 缓存优化,
-        //   不拆 Canvas 层——MiTV 弱 GPU 上多 Canvas 层的 RenderNode 开销 > 静态层不重画的节省)
+        // ★ 单 Canvas:静态谱面(blit)+ AB遮罩 + seek光标 + 播放头 + 高亮。
+        //   静态谱面用 drawImage 纹理 blit(每 system 1 次,替代几百个 drawText/drawRect),
+        //   其余动态层依赖 currentBeat/abSelection/seekMode 仍每帧画但 drawCall 极少。
         Canvas(
             modifier = Modifier.width(lineWidthDp).height(with(density) { displayHeight.toInt().toDp() }),
         ) {
@@ -156,10 +175,35 @@ fun ScoreSheet(
             val curSysIdx = if (beat > 0 && layout.systems.isNotEmpty())
                 layout.systems.indexOfFirst { beat >= it.beatStart && beat < it.beatEnd } else -1
             val bufferPx = if (layout.systems.isNotEmpty()) (layout.systems[0].height * scale).toFloat() else 0f
-            // 静态谱面
-            drawStaticScore(layout, mode, curSysIdx, bracePadPx, abSelection, seekMode, cursorMeasure,
-                score, scrollOffsetPx, viewportHeightPx, scale, bufferPx)
-            // 播放头 + 高亮
+            // 1. 静态谱面:按 system blit ImageBitmap(alpha 按行级渐隐独立设)
+            blitSystemBitmaps(bitmapCache, layout, mode, curSysIdx, bracePadPx, phScale,
+                scrollOffsetPx, viewportHeightPx, scale, bufferPx)
+            // 2. AB 遮罩灰矩形(画在静态 bitmap 之上,盖住非选区小节)
+            if (abSelection != null) {
+                drawAbDimOverlay(layout, abSelection, bracePadPx, scrollOffsetPx, viewportHeightPx, scale, bufferPx)
+            }
+            // 3. AB 圆标 + seek 光标(只画一次;非每帧变但需在静态层之上)
+            if (abSelection != null && layout.systems.isNotEmpty()) {
+                drawAbMark(layout, abSelection, scale, bracePadPx)
+            }
+            if (seekMode && layout.systems.isNotEmpty()) {
+                val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+                val cursorBeat = cursorMeasure * bpb
+                val sysIdx = layout.systems.indexOfFirst { cursorBeat >= it.beatStart && cursorBeat < it.beatEnd }
+                if (sysIdx >= 0) {
+                    val sys = layout.systems[sysIdx]
+                    val localMeasure = cursorMeasure - sys.startMeasure
+                    val barIdx = localMeasure.coerceIn(0, sys.trebleLayout.barLines.size - 2)
+                    val x1 = sys.trebleLayout.barLines[barIdx] * scale + bracePadPx
+                    val x2 = sys.trebleLayout.barLines[barIdx + 1] * scale + bracePadPx
+                    val topY = (sys.yTop + sys.trebleLayout.staffTop) * scale
+                    val botY = (sys.yTop + sys.trebleLayout.staffBottom) * scale
+                    drawRect(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.25f),
+                        androidx.compose.ui.geometry.Offset(x1.toFloat(), topY.toFloat()),
+                        androidx.compose.ui.geometry.Size((x2 - x1).toFloat(), (botY - topY).toFloat()))
+                }
+            }
+            // 4. 播放头 + 高亮
             if (newHasTarget && newW > 0) {
                 val px = targetPlayhead.x.value + bracePadPx
                 val left = px - newW / 2f
@@ -187,78 +231,270 @@ fun ScoreSheet(
     }
 }
 
-/** 绘制静态谱面(系统循环 + AB + seek)。从 Canvas lambda 内调用。 */
-private fun DrawScope.drawStaticScore(
-    layout: ScoreSheetLayout, mode: ScoreMode, curSysIdx: Int, bracePadPx: Float,
-    abSelection: com.musicsheet.tv.ui.practice.AbSelection?, seekMode: Boolean, cursorMeasure: Int,
-    score: Score, scrollOffsetPx: Float, viewportHeightPx: Float, scale: Float, bufferPx: Float,
+/** blit Paint 缓存:按 alpha 桶(0-100)复用,避免每帧 new Paint。卡拉OK仅 3 档(100/48/28)。 */
+private val blitPaintCache = HashMap<Int, android.graphics.Paint>(4)
+private fun blitPaint(alphaBucket: Int): android.graphics.Paint =
+    blitPaintCache.getOrPut(alphaBucket) {
+        android.graphics.Paint().apply { this.alpha = (alphaBucket * 255 / 100) }
+    }
+
+/**
+ * 按 system blit 静态谱面 ImageBitmap(替代原逐帧 drawStaticScore 的几百个 drawText/drawRect)。
+ *
+ * 每帧对每个可见 system:
+ * 1. 从 [cache] 取该 system 的 bitmap;未命中则 [recordSystemToBitmap] 栅格化并放入(LRU 自动回收远离视口的)。
+ * 2. 预生成当前 system 前后各 ±1 行的 bitmap,减少滚动时的生成抖动。
+ * 3. [drawImage] 做 1 次纹理 blit,alpha 按 [curSysIdx] 设行级卡拉OK渐隐(当前1.0/过去0.48/未来0.28)。
+ *
+ * @param phScale layout 宽 → 屏幕宽 的缩放(= scale,传名不同仅为语义清晰:phScale 是布局期算的)。
+ */
+private fun DrawScope.blitSystemBitmaps(
+    cache: SystemBitmapCache,
+    layout: ScoreSheetLayout, mode: ScoreMode, curSysIdx: Int, bracePadPx: Float, phScale: Float,
+    scrollOffsetPx: Float, viewportHeightPx: Float, scale: Float, bufferPx: Float,
 ) {
+    if (layout.systems.isEmpty()) return
     for ((i, sys) in layout.systems.withIndex()) {
         val sysTopOnScreen = (sys.yTop * scale).toFloat() - scrollOffsetPx
         val sysBotOnScreen = ((sys.yTop + sys.height) * scale).toFloat() - scrollOffsetPx
         if (sysBotOnScreen < -bufferPx || sysTopOnScreen > viewportHeightPx + bufferPx) continue
+        // 行级卡拉OK渐隐 alpha
         val sysAlpha = when {
             curSysIdx < 0 -> 1f; i == curSysIdx -> 1f; i < curSysIdx -> 0.48f; else -> 0.28f
         }
-        val showStaff = mode != ScoreMode.JIANPU
+        // 取/生成 bitmap(未命中则栅格化)。±1 行预生成:减少滚动抖动。
+        var bmp = cache.get(i)
+        if (bmp == null) {
+            bmp = recordSystemToBitmap(layout, mode, scale, bracePadPx, i)
+            cache.put(i, bmp)
+            // 预生成相邻行(只在它们也未命中时,避免每帧重复尝试)
+            for (adj in listOf(i - 1, i + 1)) {
+                if (adj in layout.systems.indices && cache.get(adj) == null) {
+                    cache.put(adj, recordSystemToBitmap(layout, mode, scale, bracePadPx, adj))
+                }
+            }
+        }
+        // 1 次纹理 blit 替代几百个 drawCall。
+        // 用 nativeCanvas.drawBitmap(软件位图)替代 Compose drawImage——后者在 MiTV 等弱 GPU 设备上
+        // 对软件位图的硬件加速支持不一致。drawBitmap 直接走 native 路径,可靠且 alpha 由 Paint 控制。
+        // Paint 按 alpha 桶缓存(卡拉OK仅 3 档:1.0/0.48/0.28),避免每帧 new。
+        // ★ dstOffset.y 用全页坐标(sys.yTop*scale),不减 scrollOffsetPx——
+        //   PracticeScreen 的 verticalScroll 已处理滚动(Canvas 整体跟随),Canvas 内部用全页坐标。
+        //   sysTopOnScreen(含 -scrollOffsetPx)只用于上面的视口裁剪判断。
+        val srcPaint = blitPaint(alphaBucket(sysAlpha))
+        drawContext.canvas.nativeCanvas.drawBitmap(
+            bmp.asAndroidBitmap(),
+            0f,
+            (sys.yTop * scale).toFloat(),
+            srcPaint,
+        )
+    }
+}
+
+/**
+ * AB 遮罩灰矩形:对不在 [abSelection] 选区内的小节画 [AbDim] 灰罩,盖在静态 bitmap 之上。
+ * 从原 drawStaticScore 抽出(原来混在静态循环里,现独立为动态层,因 abSelection 非每帧变但需在 bitmap 上)。
+ */
+private fun DrawScope.drawAbDimOverlay(
+    layout: ScoreSheetLayout, abSelection: com.musicsheet.tv.ui.practice.AbSelection,
+    bracePadPx: Float, scrollOffsetPx: Float, viewportHeightPx: Float, scale: Float, bufferPx: Float,
+) {
+    for (sys in layout.systems) {
+        val sysTopOnScreen = (sys.yTop * scale).toFloat() - scrollOffsetPx
+        val sysBotOnScreen = ((sys.yTop + sys.height) * scale).toFloat() - scrollOffsetPx
+        if (sysBotOnScreen < -bufferPx || sysTopOnScreen > viewportHeightPx + bufferPx) continue
         val bassOffY = (sys.yTop + sys.bassTranslateY).toFloat()
-        if (showStaff) {
-            val trebleOffY = (sys.yTop + sys.trebleLayout.viewBoxYOffset).toFloat()
-            drawStaffOps(layout.trebleOps[i], scale, bracePadPx, (trebleOffY * scale).toFloat(), sysAlpha)
-            drawStaffOps(layout.bassOps[i], scale, bracePadPx, (bassOffY * scale).toFloat(), sysAlpha)
-        }
-        if (mode == ScoreMode.BOTH && i < layout.jianpuOps.size) {
-            val tBandOffY = (sys.yTop + sys.trebleLayout.staffBottom + sys.trebleBandBaselineOffset).toFloat()
-            drawStaffOps(layout.jianpuOps[i], scale, bracePadPx, (tBandOffY * scale).toFloat(), sysAlpha)
-            if (i < layout.bassJianpuOps.size) {
-                val bBandOffY = (sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom + sys.bassBandBaselineOffset).toFloat()
-                drawStaffOps(layout.bassJianpuOps[i], scale, bracePadPx, (bBandOffY * scale).toFloat(), sysAlpha)
-            }
-        } else if (mode == ScoreMode.JIANPU) {
-            val tJpOffY = (sys.yTop + sys.trebleLayout.jianpuTop).toFloat()
-            drawStaffOps(layout.jianpuOps[i], scale, bracePadPx, (tJpOffY * scale).toFloat(), sysAlpha)
-            if (i < layout.bassJianpuOps.size) {
-                val bJpOffY = (sys.yTop + sys.bassTranslateY + sys.bassLayout.jianpuTop).toFloat()
-                drawStaffOps(layout.bassJianpuOps[i], scale, bracePadPx, (bJpOffY * scale).toFloat(), sysAlpha)
-            }
-        }
-        if (showStaff && i < layout.systemLineOps.size) {
-            drawStaffOps(layout.systemLineOps[i], scale, bracePadPx, 0f, sysAlpha)
-        }
-        drawStaffOps(listOf(layout.braceOps[i]), scale, bracePadPx, 0f, sysAlpha)
-        if (abSelection != null) {
-            val topY = (sys.yTop + sys.trebleLayout.staffTop) * scale
-            val botY = bassOffY * scale + sys.bassLayout.staffBottom * scale
-            for (mi in sys.startMeasure until sys.startMeasure + sys.measureCount) {
-                if (mi >= abSelection.startMeasure && mi <= abSelection.endMeasure) continue
-                val localM = mi - sys.startMeasure
-                val barIdx = localM.coerceIn(0, sys.trebleLayout.barLines.size - 2)
-                val x1 = sys.trebleLayout.barLines[barIdx] * scale + bracePadPx
-                val x2 = sys.trebleLayout.barLines[barIdx + 1] * scale + bracePadPx
-                drawRect(com.musicsheet.tv.ui.theme.AbDim,
-                    androidx.compose.ui.geometry.Offset(x1.toFloat(), topY.toFloat()),
-                    androidx.compose.ui.geometry.Size((x2 - x1).toFloat(), (botY - topY).toFloat()))
-            }
-        }
-    }
-    if (abSelection != null && layout.systems.isNotEmpty()) {
-        drawAbMark(layout, abSelection, scale, bracePadPx)
-    }
-    if (seekMode && layout.systems.isNotEmpty()) {
-        val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
-        val cursorBeat = cursorMeasure * bpb
-        val sysIdx = layout.systems.indexOfFirst { cursorBeat >= it.beatStart && cursorBeat < it.beatEnd }
-        if (sysIdx >= 0) {
-            val sys = layout.systems[sysIdx]
-            val localMeasure = cursorMeasure - sys.startMeasure
-            val barIdx = localMeasure.coerceIn(0, sys.trebleLayout.barLines.size - 2)
+        val topY = (sys.yTop + sys.trebleLayout.staffTop) * scale
+        val botY = bassOffY * scale + sys.bassLayout.staffBottom * scale
+        for (mi in sys.startMeasure until sys.startMeasure + sys.measureCount) {
+            if (mi >= abSelection.startMeasure && mi <= abSelection.endMeasure) continue
+            val localM = mi - sys.startMeasure
+            val barIdx = localM.coerceIn(0, sys.trebleLayout.barLines.size - 2)
             val x1 = sys.trebleLayout.barLines[barIdx] * scale + bracePadPx
             val x2 = sys.trebleLayout.barLines[barIdx + 1] * scale + bracePadPx
-            val topY = (sys.yTop + sys.trebleLayout.staffTop) * scale
-            val botY = (sys.yTop + sys.trebleLayout.staffBottom) * scale
-            drawRect(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.25f),
+            drawRect(com.musicsheet.tv.ui.theme.AbDim,
                 androidx.compose.ui.geometry.Offset(x1.toFloat(), topY.toFloat()),
                 androidx.compose.ui.geometry.Size((x2 - x1).toFloat(), (botY - topY).toFloat()))
+        }
+    }
+}
+
+/**
+ * 录制单个 system 的静态谱面到 [android.graphics.Canvas]。
+ *
+ * 用 `canvas.translate(0, -(sys.yTop*scale))` 把全页绝对坐标系平移到"以本 system 左上角为原点",
+ * 这样 [drawStaticScore] 里所有基于 `sys.yTop` 的绝对坐标计算逻辑无需改动即可复用。
+ * bitmap 内坐标系: (0,0) = 本 system 的 yTop,宽度 = layout.width*scale+bracePad*2,高度 = sys.height*scale。
+ *
+ * alpha 全部 1.0——卡拉OK渐隐(当前1.0/过去0.48/未来0.28)不烘焙进 bitmap,
+ * 改由绘制时 [androidx.compose.ui.graphics.drawscope.DrawScope.drawImage] 的 alpha 参数按 system 独立设。
+ *
+ * @param sysIdx 要录制的 system 索引。
+ */
+private fun recordOneSystemToCanvas(
+    canvas: android.graphics.Canvas,
+    layout: ScoreSheetLayout, mode: ScoreMode, scale: Float, bracePadPx: Float,
+    sysIdx: Int,
+) {
+    val sys = layout.systems[sysIdx]
+    val i = sysIdx
+    val showStaff = mode != ScoreMode.JIANPU
+    // 平移到 system 原点:后续所有 offY 仍用 sys.yTop(全页绝对),translate 抵消它。
+    val sysTopPx = (sys.yTop * scale).toFloat()
+    canvas.save()
+    canvas.translate(0f, -sysTopPx)
+    if (showStaff) {
+        val trebleOffY = ((sys.yTop + sys.trebleLayout.viewBoxYOffset) * scale).toFloat()
+        val bassOffY = ((sys.yTop + sys.bassTranslateY) * scale).toFloat()
+        drawStaffOpsToCanvas(canvas, layout.trebleOps[i], scale, bracePadPx, trebleOffY, 1f)
+        drawStaffOpsToCanvas(canvas, layout.bassOps[i], scale, bracePadPx, bassOffY, 1f)
+    }
+    if (mode == ScoreMode.BOTH && i < layout.jianpuOps.size) {
+        val tBandOffY = ((sys.yTop + sys.trebleLayout.staffBottom + sys.trebleBandBaselineOffset) * scale).toFloat()
+        drawStaffOpsToCanvas(canvas, layout.jianpuOps[i], scale, bracePadPx, tBandOffY, 1f)
+        if (i < layout.bassJianpuOps.size) {
+            val bBandOffY = ((sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom + sys.bassBandBaselineOffset) * scale).toFloat()
+            drawStaffOpsToCanvas(canvas, layout.bassJianpuOps[i], scale, bracePadPx, bBandOffY, 1f)
+        }
+    } else if (mode == ScoreMode.JIANPU) {
+        val tJpOffY = ((sys.yTop + sys.trebleLayout.jianpuTop) * scale).toFloat()
+        drawStaffOpsToCanvas(canvas, layout.jianpuOps[i], scale, bracePadPx, tJpOffY, 1f)
+        if (i < layout.bassJianpuOps.size) {
+            val bJpOffY = ((sys.yTop + sys.bassTranslateY + sys.bassLayout.jianpuTop) * scale).toFloat()
+            drawStaffOpsToCanvas(canvas, layout.bassJianpuOps[i], scale, bracePadPx, bJpOffY, 1f)
+        }
+    }
+    if (showStaff && i < layout.systemLineOps.size) {
+        drawStaffOpsToCanvas(canvas, layout.systemLineOps[i], scale, bracePadPx, 0f, 1f)
+    }
+    drawStaffOpsToCanvas(canvas, listOf(layout.braceOps[i]), scale, bracePadPx, 0f, 1f)
+    canvas.restore()
+}
+
+/**
+ * 栅格化单个 system 为 [ImageBitmap](只在 score/mode/lineWidth 变时调,结果进 [SystemBitmapCache])。
+ *
+ * 每帧绘制时由 [ScoreSheet] 的 Canvas lambda 调
+ * [androidx.compose.ui.graphics.drawscope.DrawScope.drawImage] 做 1 次纹理 blit,
+ * 替代几百个 drawText/drawRect/drawRoundRect。
+ *
+ * @return bitmap,宽度 = layout.width*scale+bracePad*2,高度 = sys.height*scale(均 coerce ≥1 防崩)。
+ */
+private fun recordSystemToBitmap(
+    layout: ScoreSheetLayout, mode: ScoreMode, scale: Float, bracePadPx: Float,
+    sysIdx: Int,
+): ImageBitmap {
+    val sys = layout.systems[sysIdx]
+    val w = ((layout.width * scale).toInt() + (bracePadPx * 2).toInt()).coerceAtLeast(1)
+    val h = ((sys.height * scale).toInt()).coerceAtLeast(1)
+    val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bmp)
+    recordOneSystemToCanvas(canvas, layout, mode, scale, bracePadPx, sysIdx)
+    return bmp.asImageBitmap()
+}
+
+/** DrawOp 列表 → android.graphics.Canvas 直接绘制（Picture 录制用，不经过 Compose DrawScope） */
+private fun drawStaffOpsToCanvas(
+    canvas: android.graphics.Canvas,
+    ops: List<DrawOp>,
+    scale: Float, offsetX: Float, offsetY: Float, alpha: Float,
+) {
+    val sc = scale
+    for (op in ops) {
+        when (op) {
+            is DrawOp.Line -> {
+                val p = com.musicsheet.tv.render.staff.geomPaint(op.stroke, (op.strokeWidth * sc).toFloat(),
+                    android.graphics.Paint.Style.STROKE, alpha)
+                canvas.drawLine(
+                    (offsetX + (op.x1 * sc).toFloat()), (offsetY + (op.y1 * sc).toFloat()),
+                    (offsetX + (op.x2 * sc).toFloat()), (offsetY + (op.y2 * sc).toFloat()), p)
+            }
+            is DrawOp.Rect -> {
+                val l = offsetX + (op.x * sc).toFloat()
+                val t = offsetY + (op.y * sc).toFloat()
+                val r = offsetX + ((op.x + op.w) * sc).toFloat()
+                val b = offsetY + ((op.y + op.h) * sc).toFloat()
+                if (op.fill != com.musicsheet.tv.render.staff.NONE) {
+                    canvas.drawRect(l, t, r, b,
+                        com.musicsheet.tv.render.staff.geomPaint(op.fill, 0f,
+                            android.graphics.Paint.Style.FILL, alpha))
+                }
+                if (op.stroke != com.musicsheet.tv.render.staff.NONE) {
+                    canvas.drawRect(l, t, r, b,
+                        com.musicsheet.tv.render.staff.geomPaint(op.stroke, (op.strokeWidth * sc).toFloat(),
+                            android.graphics.Paint.Style.STROKE, alpha))
+                }
+            }
+            is DrawOp.Glyph -> {
+                val align = when (op.anchor) {
+                    com.musicsheet.tv.render.staff.TextAnchor.START -> android.graphics.Paint.Align.LEFT
+                    com.musicsheet.tv.render.staff.TextAnchor.MIDDLE -> android.graphics.Paint.Align.CENTER
+                    com.musicsheet.tv.render.staff.TextAnchor.END -> android.graphics.Paint.Align.RIGHT
+                }
+                val p = com.musicsheet.tv.render.staff.textPaint(op.fill, (op.fontSize * sc).toFloat(), align,
+                    com.musicsheet.tv.App.bravuraTypeface, 0, alpha)
+                canvas.drawText(op.char, offsetX + (op.x * sc).toFloat(), offsetY + (op.y * sc).toFloat(), p)
+            }
+            is DrawOp.Text -> {
+                val align = when (op.anchor) {
+                    com.musicsheet.tv.render.staff.TextAnchor.START -> android.graphics.Paint.Align.LEFT
+                    com.musicsheet.tv.render.staff.TextAnchor.MIDDLE -> android.graphics.Paint.Align.CENTER
+                    com.musicsheet.tv.render.staff.TextAnchor.END -> android.graphics.Paint.Align.RIGHT
+                }
+                val p = com.musicsheet.tv.render.staff.textPaint(op.fill, (op.fontSize * sc).toFloat(), align,
+                    android.graphics.Typeface.SERIF, 1, alpha)
+                canvas.drawText(op.text, offsetX + (op.x * sc).toFloat(), offsetY + (op.y * sc).toFloat(), p)
+            }
+            is DrawOp.Circle -> {
+                val p = com.musicsheet.tv.render.staff.geomPaint(op.fill, 0f,
+                    android.graphics.Paint.Style.FILL, alpha)
+                canvas.drawCircle(offsetX + (op.cx * sc).toFloat(), offsetY + (op.cy * sc).toFloat(),
+                    (op.r * sc).toFloat(), p)
+            }
+            is DrawOp.Polygon -> {
+                if (op.points.isEmpty()) continue
+                val path = android.graphics.Path()
+                path.moveTo(
+                    (offsetX + (op.points[0].first * sc).toFloat()),
+                    (offsetY + (op.points[0].second * sc).toFloat()))
+                for (j in 1 until op.points.size) {
+                    path.lineTo(
+                        (offsetX + (op.points[j].first * sc).toFloat()),
+                        (offsetY + (op.points[j].second * sc).toFloat()))
+                }
+                path.close()
+                canvas.drawPath(path, com.musicsheet.tv.render.staff.geomPaint(op.fill, 0f,
+                    android.graphics.Paint.Style.FILL, alpha))
+            }
+            is DrawOp.Path -> {
+                // tie 连结弧/简谱弧线:解析 "M x y Q mx my x2 y2" → android.graphics.Path。
+                // 与 Compose 路径(StaffCanvas.parseComposePath)共用 parseSvgPath,保证两路绘制像素一致。
+                val cmds = com.musicsheet.tv.render.staff.parseSvgPath(op.d)
+                if (cmds.isNotEmpty()) {
+                    val path = android.graphics.Path()
+                    for (cmd in cmds) {
+                        when (cmd) {
+                            is com.musicsheet.tv.render.staff.SvgPathCmd.M -> path.moveTo(
+                                (offsetX + cmd.x * sc).toFloat(),
+                                (offsetY + cmd.y * sc).toFloat())
+                            is com.musicsheet.tv.render.staff.SvgPathCmd.Q -> path.quadTo(
+                                (offsetX + cmd.c1x * sc).toFloat(), (offsetY + cmd.c1y * sc).toFloat(),
+                                (offsetX + cmd.x * sc).toFloat(), (offsetY + cmd.y * sc).toFloat())
+                        }
+                    }
+                    if (op.fill != com.musicsheet.tv.render.staff.NONE) {
+                        canvas.drawPath(path, com.musicsheet.tv.render.staff.geomPaint(op.fill, 0f,
+                            android.graphics.Paint.Style.FILL, alpha))
+                    }
+                    if (op.stroke != com.musicsheet.tv.render.staff.NONE) {
+                        val strokePaint = com.musicsheet.tv.render.staff.geomPaint(op.stroke, (op.strokeWidth * sc).toFloat(),
+                            android.graphics.Paint.Style.STROKE, alpha)
+                        strokePaint.strokeCap = android.graphics.Paint.Cap.ROUND
+                        strokePaint.strokeJoin = android.graphics.Paint.Join.ROUND
+                        canvas.drawPath(path, strokePaint)
+                    }
+                }
+            }
         }
     }
 }

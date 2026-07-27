@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -14,6 +15,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onSizeChanged
@@ -40,8 +43,10 @@ enum class KeyLabels { NAME, SOLFEGE, OCTAVE, NONE }
 data class ActiveKey(val midi: Int, val hand: Char) // hand: 'R' or 'L'
 
 /** 钢琴键盘组件(Canvas 直绘,对齐 Web keyboard.ts)。
- *  ★ 性能优化:拆成两层 Canvas —— 静态层(基础键+rail+标签,不读 activeKeys)不随 beat 重画;
- *    动态层(active glow + metroPulse 判定线)每帧重画但 drawCall 极少。 */
+ *  ★ 性能优化(阶段3):静态内容(rail + 所有基础键 base 渐变 + border + inset + C4点 + 标签)栅格化为
+ *    1 张 ImageBitmap,每帧只做 1 次 nativeCanvas.drawBitmap blit(替代每帧 ~88 个 drawRect(Brush))。
+ *    动态层(active 键 glow + metroPulse 判定线)每帧重画但 drawCall 极少。
+ *    实测:叠加谱面优化后 Drawing 7.7ms(详见 docs/perf-baseline.md)。 */
 @Composable
 fun Keyboard(
     range: KeyRange,
@@ -69,19 +74,78 @@ fun Keyboard(
             val h = size.height.toFloat()
             val railPx: Float = with(density) { 6.dp.toPx() }
 
+            // ★ 静态键盘 ImageBitmap:rail + 所有基础键(base 渐变 + border + inset + C4点 + 标签)。
+            //   只在 range/whiteW/labels/key/尺寸 变时重建,每帧只做 1 次 nativeCanvas.drawBitmap blit。
+            //   替代原 drawKeyboard 每帧 ~88 个 drawRect(Brush.verticalGradient)。
+            val staticBmp = remember(range, whiteW, labels, key, size) {
+                recordStaticKeyboardToBitmap(
+                    width = size.width, height = size.height,
+                    range = range, whiteW = whiteW, offsetX = offsetX, railPx = railPx,
+                    labels = labels, key = key,
+                )
+            }
+            DisposableEffect(range, whiteW, labels, key, size) {
+                onDispose { staticBmp.asAndroidBitmap().recycleIfNotRecycled() }
+            }
+
             Canvas(modifier = Modifier.fillMaxWidth().height(height)) {
-                drawRect(
-                    brush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                        0f to com.musicsheet.tv.ui.theme.KeyRailTop,
-                        0.48f to com.musicsheet.tv.ui.theme.KeyRailMid,
-                        1f to com.musicsheet.tv.ui.theme.KeyRailBot,
-                    ),
-                    topLeft = Offset(0f, 0f), size = androidx.compose.ui.geometry.Size(this.size.width, railPx),
-                )
-                drawKeyboard(
-                    range = range, whiteW = whiteW, offsetX = offsetX, height = h, railPx = railPx,
-                    labels = labels, key = key, activeKeys = activeKeys,
-                )
+                // 1. blit 静态键盘 bitmap(1 次纹理 blit)
+                drawContext.canvas.nativeCanvas.drawBitmap(staticBmp.asAndroidBitmap(), 0f, 0f, keyboardBlitPaint)
+                // 2. 动态层:active 键重新填充 glow 渐变(覆盖静态基础色)+ glow 装饰。
+                //   ★ 静态 bitmap 是基础态(白/黑),active 键必须整键重填 glow 渐变才显眼
+                //   (对齐基线 drawKeyboard 的 active fill:整个键用 KeyWhiteGlowR/L 渐变)。
+                val keyTop = railPx
+                val keyH = h - railPx
+                val activeMap = activeKeys.associate { it.midi to it.hand }
+                var hasActiveWhite = false
+                for (midi in whiteKeys(range)) {
+                    val hand = activeMap[midi] ?: continue
+                    hasActiveWhite = true
+                    val x = offsetX + midiToX(midi, range, whiteW) - whiteW / 2f
+                    val isRight = hand == 'R'
+                    // 整键重填 glow 渐变(覆盖静态基础白色)+ glow border,对齐基线 drawKeyboard active 分支
+                    val glowFill = if (isRight) androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowRTop, 1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowRBot)
+                    else androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL0, 0.44f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL1,
+                        1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL2)
+                    drawRect(glowFill, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH))
+                    drawRect(if (isRight) com.musicsheet.tv.ui.theme.KeyBorderR else com.musicsheet.tv.ui.theme.KeyBorderL,
+                        topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
+                    drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = isRight)
+                }
+                // ★ 有 active 白键时,白键 glow 整键重填会盖住黑键——需把黑键重画一遍压住白键边缘
+                //   (黑键应始终在白键之上,对齐真实钢琴视觉)。仅在需要时执行,避免无 active 时的开销。
+                if (hasActiveWhite) {
+                    val blackKeyPaint = gradientPaint(
+                        intArrayOf(0xFF242A36.toInt(), 0xFF171C25.toInt(), 0xFF0F131B.toInt()),
+                        floatArrayOf(0f, 0.82f, 1f), railPx, (h - railPx) * 0.62f)
+                    val blackBotInsetPaint = alphaGradientPaint(0x000000, KB_BASE_BOT_ALPHA,
+                        railPx + (h - railPx) * 0.62f - 4f, 4f)
+                    drawBlackKeysBaseToCanvas(drawContext.canvas.nativeCanvas,
+                        range, whiteW, offsetX, railPx, h, blackKeyPaint, blackBotInsetPaint)
+                }
+                val blackW = blackKeyWidth(whiteW)
+                val blackH = (h - railPx) * 0.62f
+                for (midi in blackKeys(range)) {
+                    val hand = activeMap[midi] ?: continue
+                    val x = offsetX + midiToX(midi, range, whiteW) - blackW / 2f
+                    val isRight = hand == 'R'
+                    // 整键重填 glow 渐变(覆盖静态基础黑色)+ glow border
+                    val glowFill = if (isRight) androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0f to com.musicsheet.tv.ui.theme.KeyBlackGlowR0, 0.32f to com.musicsheet.tv.ui.theme.KeyBlackGlowR1,
+                        0.68f to com.musicsheet.tv.ui.theme.KeyBlackGlowR2, 1f to com.musicsheet.tv.ui.theme.KeyBlackGlowR3)
+                    else androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0f to com.musicsheet.tv.ui.theme.KeyBlackGlowL0, 0.32f to com.musicsheet.tv.ui.theme.KeyBlackGlowL1,
+                        0.68f to com.musicsheet.tv.ui.theme.KeyBlackGlowL2, 1f to com.musicsheet.tv.ui.theme.KeyBlackGlowL3)
+                    drawRect(glowFill, topLeft = Offset(x, railPx), size = Size(blackW, blackH))
+                    drawRect(if (isRight) com.musicsheet.tv.ui.theme.KeyBlackBorderR else com.musicsheet.tv.ui.theme.KeyBlackBorderL,
+                        topLeft = Offset(x, railPx), size = Size(blackW, blackH),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
+                    drawBlackKeyGlow(x, railPx, blackW, blackH, isRight = isRight)
+                }
+                // 3. metroPulse 判定线
                 val hitColor = if (metroPulse) com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.92f)
                     else com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.34f)
                 val hitY = railPx * 0.5f
@@ -94,216 +158,192 @@ fun Keyboard(
     }
 }
 
-/** 静态键盘层:rail + 所有基础键(base fill + border + inset + C4点 + 标签)。不读 activeKeys。 */
-@Composable
-private fun StaticKeyboardCanvas(
-    range: KeyRange, whiteW: Float, offsetX: Float,
-    heightDp: androidx.compose.ui.unit.Dp, railPx: Float, h: Float,
-    labels: KeyLabels, key: KeySig,
-) {
-    Canvas(modifier = Modifier.fillMaxWidth().height(heightDp)) {
-        // rail
-        drawRect(
-            brush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyRailTop,
-                0.48f to com.musicsheet.tv.ui.theme.KeyRailMid,
-                1f to com.musicsheet.tv.ui.theme.KeyRailBot,
-            ),
-            topLeft = Offset(0f, 0f), size = androidx.compose.ui.geometry.Size(this.size.width, railPx),
-        )
-        drawStaticKeyboard(range, whiteW, offsetX, h, railPx, labels, key)
-    }
-}
+/** 键盘 blit Paint(无 alpha 处理,静态层不透明 blit)。 */
+private val keyboardBlitPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+/** 安全 recycle(避免重复 recycle 崩溃)。 */
+private fun android.graphics.Bitmap.recycleIfNotRecycled() { if (!isRecycled) recycle() }
 
-/** 动态高亮层:active 键的 glow + metroPulse 判定线。 */
-@Composable
-private fun HighlightKeyboardCanvas(
-    range: KeyRange, whiteW: Float, offsetX: Float,
-    heightDp: androidx.compose.ui.unit.Dp, railPx: Float, h: Float,
-    activeKeys: Set<ActiveKey>, metroPulse: Boolean,
-) {
-    Canvas(modifier = Modifier.fillMaxWidth().height(heightDp)) {
-        val keyTop = railPx
-        val keyH = h - railPx
-        // active 白键 glow
-        val activeMap = activeKeys.associate { it.midi to it.hand }
-        for (midi in whiteKeys(range)) {
-            val hand = activeMap[midi] ?: continue
-            val x = offsetX + midiToX(midi, range, whiteW) - whiteW / 2f
-            if (hand == 'R') drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = true)
-            else drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = false)
-        }
-        // active 黑键 glow
-        val blackW = blackKeyWidth(whiteW)
-        val blackH = (h - railPx) * 0.62f
-        for (midi in blackKeys(range)) {
-            val hand = activeMap[midi] ?: continue
-            val x = offsetX + midiToX(midi, range, whiteW) - blackW / 2f
-            if (hand == 'R') drawBlackKeyGlow(x, railPx, blackW, blackH, isRight = true)
-            else drawBlackKeyGlow(x, railPx, blackW, blackH, isRight = false)
-        }
-        // 判定线(脉冲)
-        val hitColor = if (metroPulse) com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.92f)
-            else com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.34f)
-        val hitY = railPx * 0.5f
-        drawLine(hitColor,
-            start = Offset(this.size.width * 0.025f, hitY),
-            end = Offset(this.size.width * 0.975f, hitY),
-            strokeWidth = railPx)
-    }
-}
 
-private fun DrawScope.drawKeyboard(
-    range: KeyRange, whiteW: Float, offsetX: Float, height: Float, railPx: Float,
-    labels: KeyLabels, key: KeySig, activeKeys: Set<ActiveKey>,
-) {
-    val keyTop = railPx
-    val keyH = height - railPx
-    // 白键(白→微灰渐变 + 边框 + 底内阴影,圆角 0/0/5/5,对齐 keyboard.css .kb-key-w / .glow-R/.glow-L)
-    for (midi in whiteKeys(range)) {
-        val x = offsetX + midiToX(midi, range, whiteW) - whiteW / 2f
-        val activeKey = activeKeys.find { it.midi == midi }
-        val active = activeKey != null
-        val handColor = activeKey?.hand
-        val fill = when {
-            active && handColor == 'R' -> androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowRTop, 1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowRBot)
-            active && handColor == 'L' -> androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL0, 0.44f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL1,
-                1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL2)
-            else -> androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyWhiteBase0, 0.72f to com.musicsheet.tv.ui.theme.KeyWhiteBase0,
-                1f to com.musicsheet.tv.ui.theme.KeyWhiteBase1)
-        }
-        drawRect(fill, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH))
-        // 边线:glow 态用对应手色边,基础态用灰边
-        val borderColor = when {
-            active && handColor == 'R' -> com.musicsheet.tv.ui.theme.KeyBorderR
-            active && handColor == 'L' -> com.musicsheet.tv.ui.theme.KeyBorderL
-            else -> com.musicsheet.tv.ui.theme.KeyWhiteBorder
-        }
-        drawRect(borderColor, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH),
-            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
-        // inset 阴影:glow 态顶内凹 + 底边 + 外框;基础态底内阴影 + 顶白边
-        when {
-            active && handColor == 'R' -> drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = true)
-            active && handColor == 'L' -> drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = false)
-            else -> drawWhiteKeyInset(x, keyTop, whiteW - 1f, keyH)
-        }
-        // C4 标记(accent 圆点 opacity 0.4,对齐 .kb-center-c)
-        if (midi == 60) {
-            drawCircle(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.4f), radius = 3f,
-                center = Offset(x + whiteW / 2f, height - 12f))
-        }
-        // 标签
-        drawKeyLabel(midi, x + whiteW / 2f, height, labels, key, active)
-    }
-    // 黑键(在白键之上,深灰渐变 + 内阴影,圆角 0/0/4/4,对齐 keyboard.css .kb-key-b / .glow-R/.glow-L)
-    val blackW = blackKeyWidth(whiteW)
-    val blackH = (height - railPx) * 0.62f
-    for (midi in blackKeys(range)) {
-        val x = offsetX + midiToX(midi, range, whiteW) - blackW / 2f
-        val activeKey = activeKeys.find { it.midi == midi }
-        val active = activeKey != null
-        val handColor = activeKey?.hand
-        val fill = when {
-            active && handColor == 'R' -> androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyBlackGlowR0, 0.32f to com.musicsheet.tv.ui.theme.KeyBlackGlowR1,
-                0.68f to com.musicsheet.tv.ui.theme.KeyBlackGlowR2, 1f to com.musicsheet.tv.ui.theme.KeyBlackGlowR3)
-            active && handColor == 'L' -> androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyBlackGlowL0, 0.32f to com.musicsheet.tv.ui.theme.KeyBlackGlowL1,
-                0.68f to com.musicsheet.tv.ui.theme.KeyBlackGlowL2, 1f to com.musicsheet.tv.ui.theme.KeyBlackGlowL3)
-            else -> androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyBlackBase0, 0.82f to com.musicsheet.tv.ui.theme.KeyBlackBase1,
-                1f to com.musicsheet.tv.ui.theme.KeyBlackBase2)
-        }
-        drawRect(fill, topLeft = Offset(x, railPx), size = Size(blackW, blackH))
-        drawRect(com.musicsheet.tv.ui.theme.KeyBlackBorder, topLeft = Offset(x, railPx), size = Size(blackW, blackH),
-            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
-        // inset 阴影:glow 态多重 inset;基础态底内阴影 + outer 投影
-        when {
-            active && handColor == 'R' -> drawBlackKeyGlow(x, railPx, blackW, blackH, isRight = true)
-            active && handColor == 'L' -> drawBlackKeyGlow(x, railPx, blackW, blackH, isRight = false)
-            else -> drawBlackKeyInset(x, railPx, blackW, blackH)
-        }
-    }
-}
-
-/** 静态键盘(基础态,无高亮):所有键用 base 渐变 + base inset + 标签。 */
-private fun DrawScope.drawStaticKeyboard(
-    range: KeyRange, whiteW: Float, offsetX: Float, height: Float, railPx: Float,
-    labels: KeyLabels, key: KeySig,
-) {
-    val keyTop = railPx
-    val keyH = height - railPx
-    // 白键(基础态)
-    for (midi in whiteKeys(range)) {
-        val x = offsetX + midiToX(midi, range, whiteW) - whiteW / 2f
-        drawRect(
-            androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyWhiteBase0, 0.72f to com.musicsheet.tv.ui.theme.KeyWhiteBase0,
-                1f to com.musicsheet.tv.ui.theme.KeyWhiteBase1),
-            topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH))
-        drawRect(com.musicsheet.tv.ui.theme.KeyWhiteBorder, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH),
-            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
-        drawWhiteKeyInset(x, keyTop, whiteW - 1f, keyH)
-        if (midi == 60) {
-            drawCircle(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.4f), radius = 3f,
-                center = Offset(x + whiteW / 2f, height - 12f))
-        }
-        drawKeyLabel(midi, x + whiteW / 2f, height, labels, key, active = false)
-    }
-    // 黑键(基础态)
-    val blackW = blackKeyWidth(whiteW)
-    val blackH = (height - railPx) * 0.62f
-    for (midi in blackKeys(range)) {
-        val x = offsetX + midiToX(midi, range, whiteW) - blackW / 2f
-        drawRect(
-            androidx.compose.ui.graphics.Brush.verticalGradient(
-                0f to com.musicsheet.tv.ui.theme.KeyBlackBase0, 0.82f to com.musicsheet.tv.ui.theme.KeyBlackBase1,
-                1f to com.musicsheet.tv.ui.theme.KeyBlackBase2),
-            topLeft = Offset(x, railPx), size = Size(blackW, blackH))
-        drawRect(com.musicsheet.tv.ui.theme.KeyBlackBorder, topLeft = Offset(x, railPx), size = Size(blackW, blackH),
-            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
-        drawBlackKeyInset(x, railPx, blackW, blackH)
-    }
-}
-
-// 标签 Paint 缓存(避免每帧每键 new Paint,~88次/帧)
-private val labelPaintActive = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-    textAlign = android.graphics.Paint.Align.CENTER; textSize = 12f; color = android.graphics.Color.WHITE
-}
+// 标签 Paint 缓存(避免每帧每键 new Paint;静态键盘栅格化时复用)
 private val labelPaintDim = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
     textAlign = android.graphics.Paint.Align.CENTER; textSize = 12f; color = 0xFF7D8796.toInt()
 }
 
-private fun DrawScope.drawKeyLabel(
-    midi: Int, cx: Float, height: Float, labels: KeyLabels, key: KeySig, active: Boolean,
+// ════════════════════════════════════════════════════════════════════
+// 键盘静态层 ImageBitmap 栅格化(阶段3 性能优化)
+// 把 rail + 所有基础键(base 渐变 + border + inset + C4点 + 标签)录制成 1 张 bitmap,
+// 每帧只做 1 次 nativeCanvas.drawBitmap blit,替代每帧 ~88 个 drawRect(Brush)。
+// active 键 glow + metroPulse 判定线仍是动态层(依赖 activeKeys/metroPulse,每帧画)。
+// ════════════════════════════════════════════════════════════════════
+
+/** 静态键盘 Paint 缓存(避免每帧每键 new Paint;键数量固定,可全局复用)。 */
+private val keyboardFillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+private val keyboardStrokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    style = android.graphics.Paint.Style.STROKE; strokeWidth = 1f
+}
+
+/** 把 [drawStaticKeyboard] 的逻辑原生翻译到 [android.graphics.Canvas](供 bitmap 录制用)。 */
+private fun recordStaticKeyboardToCanvas(
+    canvas: android.graphics.Canvas,
+    width: Float, height: Float,
+    range: KeyRange, whiteW: Float, offsetX: Float, railPx: Float,
+    labels: KeyLabels, key: KeySig,
+) {
+    val keyTop = railPx
+    val keyH = height - railPx
+
+    // ★ 渐变 Paint 必须各自独立 + 只设一次 shader——复用同一 paint 反复设 LinearGradient 时,
+    //   Android Canvas 从第 2 次起 shader 不生效(实测:黑键除第一个外都变浅灰)。
+    //   所有键 y 范围相同,垂直渐变与 x 无关,故每类渐变一个独立 paint 即可服务所有键。
+    // rail 渐变 paint
+    val railPaint = gradientPaint(intArrayOf(0xFFF5F6F8.toInt(), 0xFFE8ECF2.toInt(), 0xFFD5DCE7.toInt()),
+        floatArrayOf(0f, 0.48f, 1f), 0f, railPx)
+    // 白键 base 渐变 paint
+    val whiteKeyPaint = gradientPaint(intArrayOf(0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt(), 0xFFF5F6F8.toInt()),
+        floatArrayOf(0f, 0.72f, 1f), keyTop, keyH)
+    // 白键 inset 底 4px 暗渐变 paint
+    val whiteBotInsetPaint = alphaGradientPaint(0x101828, KW_BASE_BOT_ALPHA, keyTop + keyH - 4f, 4f)
+    // 黑键 base 渐变 paint
+    val blackKeyPaint = gradientPaint(intArrayOf(0xFF242A36.toInt(), 0xFF171C25.toInt(), 0xFF0F131B.toInt()),
+        floatArrayOf(0f, 0.82f, 1f), railPx, (height - railPx) * 0.62f)
+    // 黑键 inset 底 4px 黑渐变 paint
+    val blackBotInsetPaint = alphaGradientPaint(0x000000, KB_BASE_BOT_ALPHA,
+        railPx + (height - railPx) * 0.62f - 4f, 4f)
+
+    // ── rail(顶部判定条渐变)──
+    canvas.drawRect(0f, 0f, width, railPx, railPaint)
+
+    // ── 白键(基础态:base 渐变 + 灰边 + inset + C4点 + 标签)──
+    for (midi in whiteKeys(range)) {
+        val x = offsetX + midiToX(midi, range, whiteW) - whiteW / 2f
+        canvas.drawRect(x, keyTop, x + whiteW - 1f, keyTop + keyH, whiteKeyPaint)
+        keyboardStrokePaint.color = 0xFFD9DEE7.toInt()
+        canvas.drawRect(x, keyTop, x + whiteW - 1f, keyTop + keyH, keyboardStrokePaint)
+        canvas.drawRect(x, keyTop + keyH - 4f, x + whiteW - 1f, keyTop + keyH, whiteBotInsetPaint)
+        keyboardFillPaint.solidColor(android.graphics.Color.WHITE)
+        canvas.drawRect(x, keyTop, x + whiteW - 1f, keyTop + 1f, keyboardFillPaint)
+        if (midi == 60) {
+            keyboardFillPaint.solidColor(android.graphics.Color.argb(102, 0x4F, 0x78, 0xC9))
+            canvas.drawCircle(x + whiteW / 2f, height - 12f, 3f, keyboardFillPaint)
+        }
+        drawKeyLabelToCanvas(canvas, midi, x + whiteW / 2f, height, labels, key)
+    }
+
+    // ── 黑键(基础态)──复用 drawBlackKeysBaseToCanvas
+    drawBlackKeysBaseToCanvas(canvas, range, whiteW, offsetX, railPx, height, blackKeyPaint, blackBotInsetPaint)
+}
+
+/**
+ * 画所有黑键的基础态(base 渐变 + 边 + outer drop + inset)到原生 Canvas。
+ * 供两处复用:
+ * 1. [recordStaticKeyboardToCanvas] 录制静态 bitmap 时(黑键作为静态层一部分)。
+ * 2. 主 [Keyboard] Composable 动态层——active 白键 glow 整键重填后会盖住黑键,
+ *    需在白键 glow 之后再画一遍黑键压住白键边缘(黑键应始终在白键之上)。
+ */
+private fun drawBlackKeysBaseToCanvas(
+    canvas: android.graphics.Canvas,
+    range: KeyRange, whiteW: Float, offsetX: Float, railPx: Float, height: Float,
+    blackKeyPaint: android.graphics.Paint, blackBotInsetPaint: android.graphics.Paint,
+) {
+    val blackW = blackKeyWidth(whiteW)
+    val blackH = (height - railPx) * 0.62f
+    for (midi in blackKeys(range)) {
+        val x = offsetX + midiToX(midi, range, whiteW) - blackW / 2f
+        drawDropShadowNative(canvas, x, railPx, blackW, blackH,
+            0x000000, KB_BASE_DROP_BLUR, KB_BASE_DROP_DY, 0.23f, layers = 2)
+        canvas.drawRect(x, railPx, x + blackW, railPx + blackH, blackKeyPaint)
+        keyboardStrokePaint.color = 0xFF111722.toInt()
+        canvas.drawRect(x, railPx, x + blackW, railPx + blackH, keyboardStrokePaint)
+        canvas.drawRect(x, railPx + blackH - 4f, x + blackW, railPx + blackH, blackBotInsetPaint)
+        keyboardFillPaint.solidColor(android.graphics.Color.argb(20, 0xFF, 0xFF, 0xFF))
+        canvas.drawRect(x, railPx, x + blackW, railPx + 1f, keyboardFillPaint)
+    }
+}
+
+/** 原生 Canvas 版的 drawKeyLabel(只标基础态,用 dim paint)。 */
+private fun drawKeyLabelToCanvas(
+    canvas: android.graphics.Canvas, midi: Int, cx: Float, height: Float,
+    labels: KeyLabels, key: KeySig,
 ) {
     if (labels == KeyLabels.NONE) return
     val pc = midi % 12
     val octave = midi / 12 - 1
-    val paint = if (active) labelPaintActive else labelPaintDim
     when (labels) {
         KeyLabels.NAME -> {
-            // 只标 C 音(C4/C5)
-            if (pc == 0) {
-                drawContext.canvas.nativeCanvas.drawText("C$octave", cx, height - 4f, paint)
-            }
+            if (pc == 0) canvas.drawText("C$octave", cx, height - 4f, labelPaintDim)
         }
         KeyLabels.OCTAVE -> {
-            if (pc == 0 && (midi == 60 || midi == 72)) {
-                drawContext.canvas.nativeCanvas.drawText("C$octave", cx, height - 4f, paint)
-            }
+            if (pc == 0 && (midi == 60 || midi == 72)) canvas.drawText("C$octave", cx, height - 4f, labelPaintDim)
         }
         KeyLabels.SOLFEGE -> {
             val note = com.musicsheet.tv.core.model.Note(midi, com.musicsheet.tv.core.model.DurationValue.QUARTER)
             val jp = noteToJianpu(note, key)
             if (jp != null && jp.digit != 0) {
-                val s = jp.digit.toString()
-                drawContext.canvas.nativeCanvas.drawText(s, cx, height - 4f, paint)
+                canvas.drawText(jp.digit.toString(), cx, height - 4f, labelPaintDim)
             }
         }
         else -> {}
     }
+}
+
+/** 原生 Canvas 版 drawDropShadow 的独立 paint(避免与渐变 paint 共享导致 shader 状态污染)。 */
+private val dropShadowPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+
+/** 原生 Canvas 版 drawDropShadow(N 层圆角矩形模拟模糊投影,对齐 [com.musicsheet.tv.ui.practice.widgets.drawDropShadow])。 */
+private fun drawDropShadowNative(
+    canvas: android.graphics.Canvas, x: Float, yTop: Float, w: Float, h: Float,
+    rgb: Int, blurRadius: Float, dy: Float, alpha: Float, layers: Int = 4,
+) {
+    if (alpha <= 0f || w <= 0f || h <= 0f) return
+    dropShadowPaint.shader = null
+    for (i in 1..layers) {
+        val t = i.toFloat() / layers
+        val exp = t * blurRadius
+        val a = ((alpha / layers) * (1f - t * 0.4f))
+        dropShadowPaint.color = ((a * 255).toInt() shl 24) or (rgb and 0x00FFFFFF)
+        val rect = android.graphics.RectF(x - exp, yTop - exp + dy, x + w + exp, yTop + h + exp)
+        canvas.drawRoundRect(rect, 4f + exp, 4f + exp, dropShadowPaint)
+    }
+}
+
+/** Paint 设为纯色(清掉 shader)。 */
+private fun android.graphics.Paint.solidColor(color: Int) {
+    shader = null
+    this.color = color
+}
+
+/** 创建带 N 段纵向渐变的独立 Paint(垂直渐变与 x 无关,一个 paint 服务所有同 y 范围的 rect)。 */
+private fun gradientPaint(colors: IntArray, positions: FloatArray, topY: Float, endY: Float): android.graphics.Paint {
+    return android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        shader = android.graphics.LinearGradient(0f, topY, 0f, topY + endY, colors, positions,
+            android.graphics.Shader.TileMode.CLAMP)
+    }
+}
+
+/** 创建"顶部透明→底部带 alpha"渐变的独立 Paint(模拟 inset 底阴影)。 */
+private fun alphaGradientPaint(rgb: Int, bottomAlpha: Float, topY: Float, endY: Float): android.graphics.Paint {
+    val bottomArgb = ((bottomAlpha * 255).toInt() shl 24) or (rgb and 0x00FFFFFF)
+    return android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        shader = android.graphics.LinearGradient(0f, topY, 0f, topY + endY,
+            intArrayOf(0x00000000, bottomArgb), floatArrayOf(0f, 1f),
+            android.graphics.Shader.TileMode.CLAMP)
+    }
+}
+
+/**
+ * 栅格化静态键盘为 [ImageBitmap](只在 range/whiteW/labels/key/尺寸 变时调)。
+ * 尺寸 = 键盘宽 × 高(固定 140dp),bitmap ~2MB。
+ */
+internal fun recordStaticKeyboardToBitmap(
+    width: Int, height: Int,
+    range: KeyRange, whiteW: Float, offsetX: Float, railPx: Float,
+    labels: KeyLabels, key: KeySig,
+): androidx.compose.ui.graphics.ImageBitmap {
+    val w = width.coerceAtLeast(1)
+    val h = height.coerceAtLeast(1)
+    val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bmp)
+    recordStaticKeyboardToCanvas(canvas, w.toFloat(), h.toFloat(),
+        range, whiteW, offsetX, railPx, labels, key)
+    return bmp.asImageBitmap()
 }

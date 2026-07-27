@@ -202,28 +202,20 @@ private fun androidPaintFill(color: Int, alpha: Float = 1f): android.graphics.Pa
 
 /** 解析简单 SVG path(支持 M x y / Q mx cy x y),用于连结弧 → Compose Path */
 private fun parseComposePath(d: String, scale: Float, offX: Float, offY: Float): Path {
+    // 复用 parseSvgPath(与原生 Canvas 栅格化路径共用),保证两路绘制像素一致。
     val path = Path()
-    val tokens = d.trim().split(Regex("\\s+"))
-    var i = 0
-    while (i < tokens.size) {
-        when (tokens[i]) {
-            "M" -> {
-                path.moveTo(
-                    (offX + tokens[i + 1].toDouble() * scale).toFloat(),
-                    (offY + tokens[i + 2].toDouble() * scale).toFloat(),
-                )
-                i += 3
-            }
-            "Q" -> {
-                path.quadraticTo(
-                    (offX + tokens[i + 1].toDouble() * scale).toFloat(),
-                    (offY + tokens[i + 2].toDouble() * scale).toFloat(),
-                    (offX + tokens[i + 3].toDouble() * scale).toFloat(),
-                    (offY + tokens[i + 4].toDouble() * scale).toFloat(),
-                )
-                i += 5
-            }
-            else -> i++
+    for (cmd in parseSvgPath(d)) {
+        when (cmd) {
+            is SvgPathCmd.M -> path.moveTo(
+                (offX + cmd.x * scale).toFloat(),
+                (offY + cmd.y * scale).toFloat(),
+            )
+            is SvgPathCmd.Q -> path.quadraticTo(
+                (offX + cmd.c1x * scale).toFloat(),
+                (offY + cmd.c1y * scale).toFloat(),
+                (offX + cmd.x * scale).toFloat(),
+                (offY + cmd.y * scale).toFloat(),
+            )
         }
     }
     return path
