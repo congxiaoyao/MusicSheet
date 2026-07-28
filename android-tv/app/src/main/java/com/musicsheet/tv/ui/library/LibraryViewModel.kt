@@ -57,6 +57,9 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(LibraryUiState(loading = true))
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
 
+    /** 曲库首曲 id(供广播 open 无 id 时用);列表为空返回 null。 */
+    fun firstScoreId(): String? = _state.value.metas.firstOrNull()?.id
+
     init {
         // 从 DataStore 读保存的服务器地址,重建 api 后刷新
         viewModelScope.launch {

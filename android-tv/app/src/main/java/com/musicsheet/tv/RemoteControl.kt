@@ -13,16 +13,39 @@ import com.musicsheet.tv.ui.practice.PracticeViewModel
 //   adb shell am broadcast -a com.musicsheet.tv.CMD --es action seek --ei measure 5
 //   adb shell am broadcast -a com.musicsheet.tv.CMD --es action metro
 //   adb shell am broadcast -a com.musicsheet.tv.CMD --es action hand --es val right
+//   adb shell am broadcast -a com.musicsheet.tv.CMD --es action open           # 进第一首
+//   adb shell am broadcast -a com.musicsheet.tv.CMD --es action open --es id <scoreId>
+//   adb shell am broadcast -a com.musicsheet.tv.CMD --es action back           # 返回曲库
 
-/** 全局 VM 引用(由 AppRoot 在进入 Practice 时设置,离开时清空) */
+/** 全局导航 + VM 引用(由 AppRoot / Practice 设置,供广播接收器操作) */
 object RemoteControl {
     @Volatile var vm: PracticeViewModel? = null
+    /** 打开某曲进入练琴页(scoreId 为空则打开第一首);由 AppRoot 注入。 */
+    @Volatile var openScore: ((String?) -> Unit)? = null
+    /** 返回曲库页;由 AppRoot 注入。 */
+    @Volatile var goBack: (() -> Unit)? = null
+    /** open 无 id 时置位,交给 LibraryScreen 用首曲 id 打开。 */
+    @Volatile var pendingOpenFirst: Boolean = false
 }
 
 /** 广播接收器:解析 action 分发到 ViewModel */
 class RemoteControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.getStringExtra("action") ?: return
+        // 导航类命令(open/back)不依赖 practice VM,单独处理。
+        when (action) {
+            "open" -> {
+                val id = intent.getStringExtra("id")
+                RemoteControl.openScore?.invoke(id)
+                    ?: Log.i("RemoteControl", "openScore 未就绪,忽略 open")
+                return
+            }
+            "back" -> {
+                RemoteControl.goBack?.invoke()
+                    ?: Log.i("RemoteControl", "goBack 未就绪,忽略 back")
+                return
+            }
+        }
         val vm = RemoteControl.vm ?: run {
             Log.i("RemoteControl", "vm 未就绪(不在练琴页),忽略 action=$action")
             return

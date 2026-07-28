@@ -19,6 +19,7 @@ import androidx.compose.material3.MaterialTheme as M3MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -68,6 +69,16 @@ sealed class Screen {
 fun AppRoot(modifier: Modifier = Modifier) {
     var currentScreen by remember { mutableStateOf<Screen>(Screen.Library) }
 
+    // 广播导航口子:open(进某曲/第一首) / back(回曲库)。id 为空则由 Library 决定第一首。
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        RemoteControl.openScore = { id ->
+            if (id != null) currentScreen = Screen.Practice(id)
+            else RemoteControl.pendingOpenFirst = true  // 交给 LibraryScreen 用首曲 id 打开
+        }
+        RemoteControl.goBack = { currentScreen = Screen.Library }
+        onDispose { RemoteControl.openScore = null; RemoteControl.goBack = null }
+    }
+
     AnimatedContent(
         targetState = currentScreen,
         transitionSpec = { fadeIn() togetherWith fadeOut() },
@@ -76,6 +87,14 @@ fun AppRoot(modifier: Modifier = Modifier) {
         when (screen) {
             Screen.Library -> {
                 val vm: LibraryViewModel = viewModel()
+                val libState by vm.state.collectAsState()
+                // 广播 open(无 id)时用曲库首曲打开(等 metas 到位后触发)
+                androidx.compose.runtime.LaunchedEffect(RemoteControl.pendingOpenFirst, libState.metas) {
+                    if (RemoteControl.pendingOpenFirst && libState.metas.isNotEmpty()) {
+                        RemoteControl.pendingOpenFirst = false
+                        libState.metas.firstOrNull()?.id?.let { currentScreen = Screen.Practice(it) }
+                    }
+                }
                 LibraryScreen(
                     viewModel = vm,
                     onOpenScore = { id -> currentScreen = Screen.Practice(id) },
