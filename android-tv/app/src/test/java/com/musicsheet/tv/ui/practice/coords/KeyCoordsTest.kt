@@ -120,10 +120,20 @@ class KeyCoordsTest {
         assertTrue("60 应在范围内", 60 in range.low..range.high)
     }
 
-    @Test fun computeAutoRange_clampsToMidiRange() {
+    @Test fun computeAutoRange_symmetricAroundC4() {
+        // 新逻辑(对齐 Web whiteKeyRange):以 C4(60) 为中心对称展开 wing 个白键,
+        // 不再 clamp 到 [21,108]。全范围输入 → wing 取最大需求,low/high 都是白键、含 60。
         val range = computeAutoRange(listOf(21, 108))  // 全范围
-        assertTrue("low=${range.low} >= 21", range.low >= 21)
-        assertTrue("high=${range.high} <= 108", range.high <= 108)
+        // 两端必须是白键(新逻辑以白键偏移量展开)
+        assertTrue("low=${range.low} 应是白键", isWhite(range.low))
+        assertTrue("high=${range.high} 应是白键", isWhite(range.high))
+        // 60 必在范围内(以 C4 为中心)
+        assertTrue("60 应在范围内", 60 in range.low..range.high)
+        // 对称性:low 和 high 距 60 的白键数相等
+        //   whiteKeys(low..60).size - 1 == whiteKeys(60..high).size - 1
+        val below = whiteKeys(KeyRange(range.low, 60)).size - 1
+        val above = whiteKeys(KeyRange(60, range.high)).size - 1
+        assertEquals("应对称(下方白键数=$below, 上方=$above)", below, above)
     }
 
     // ── rangeWidth ───────────────────────────────────────────────
