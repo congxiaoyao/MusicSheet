@@ -90,6 +90,10 @@ fun ScoreSheet(
     // 视口裁剪:滚动偏移 + 视口高度,用于跳过完全离屏的系统。
     scrollOffsetPx: Float = 0f,
     viewportHeightPx: Float = Float.MAX_VALUE,
+    /** 【P2-4】是否由本组件画纸面背景/左右边框/投影。
+     *  练琴页传 false —— 纸面已由 PracticeScreen 的全高底层承担(避免短曲子纸面不撑满 stage);
+     *  独立使用(如缩略图/测试)时传 true 保持自包含。 */
+    paperBackground: Boolean = true,
 ) {
     val density = LocalDensity.current
     val lineWidthPx = with(density) { lineWidthDp.toPx() }
@@ -104,15 +108,20 @@ fun ScoreSheet(
             .width(lineWidthDp)
             .height(with(density) { displayHeight.toInt().toDp() })
             // Web .pa-score-area:无圆角矩形 + 柔和大扩散投影(0 18px 70px rgba(24,32,48,.07)) + 仅左右 1px 边框 + 背景 #fbfcfe
-            .shadow(22.dp, RectangleShape, clip = false, ambientColor = Color(0xFF182030), spotColor = Color(0xFF182030))
-            .background(com.musicsheet.tv.ui.theme.ScoreAreaBg)
-            .drawBehind {
-                // 仅左右两条 1dp 竖边框(不画上下),对齐 Web border-left/right: 1px rgba(220,225,234,.7)
-                val bw = 1.dp.toPx()
-                val bc = com.musicsheet.tv.ui.theme.ScoreAreaBorder
-                drawRect(color = bc, topLeft = Offset(0f, 0f), size = Size(bw, size.height))
-                drawRect(color = bc, topLeft = Offset(size.width - bw, 0f), size = Size(bw, size.height))
-            },
+            // 【P2-4】paperBackground=false 时跳过 —— 练琴页由 PracticeScreen 的全高底层统一画。
+            .then(
+                if (paperBackground) Modifier
+                    .shadow(22.dp, RectangleShape, clip = false, ambientColor = Color(0xFF182030), spotColor = Color(0xFF182030))
+                    .background(com.musicsheet.tv.ui.theme.ScoreAreaBg)
+                    .drawBehind {
+                        // 仅左右两条 1dp 竖边框(不画上下),对齐 Web border-left/right: 1px rgba(220,225,234,.7)
+                        val bw = 1.dp.toPx()
+                        val bc = com.musicsheet.tv.ui.theme.ScoreAreaBorder
+                        drawRect(color = bc, topLeft = Offset(0f, 0f), size = Size(bw, size.height))
+                        drawRect(color = bc, topLeft = Offset(size.width - bw, 0f), size = Size(bw, size.height))
+                    }
+                else Modifier
+            ),
     ) {
         val phScale = if (layout.width > 0) (lineWidthPx / layout.width).toFloat() else 1f
         val ss = layout.systems.firstOrNull()?.trebleLayout?.staffSpace ?: 11.5

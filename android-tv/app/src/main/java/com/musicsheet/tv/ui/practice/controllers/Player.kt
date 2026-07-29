@@ -107,25 +107,40 @@ class Player(private val synth: SynthEngine) {
         Log.i(TAG, "playFrom beat=$startBeat bpm=$bpm secPerBeat=$secPerBeat gen=$gen")
     }
 
+    /**
+     * 【P2-5】帧时钟驱动 tick 循环。
+     *
+     * 旧实现用 `Handler.postDelayed(16ms)` 固定轮询:① 不与 vsync 对齐,与屏幕刷新错拍会产生
+     * 视觉抖动;② 在 60Hz 之外的刷新率(TV 常见 50/120Hz)上误差累积。
+     *
+     * 改用 `Choreographer.postFrameCallback` —— 与 Compose 的 `withFrameNanos` 同一帧时钟源
+     * (二者底层都是 Choreographer),既保证与 vsync 对齐,又不需要把 Player 变成 Composable/协程作用域。
+     * tickGen 守卫逻辑不变(旧循环 gen 不匹配即自然终止)。
+     */
     private fun startTickLoop(gen: Long) {
-        val handler = android.os.Handler(android.os.Looper.getMainLooper())
-        val frameMs = 16L  // ~60fps
-        val tick = object : Runnable {
-            override fun run() {
+        val choreographer = android.view.Choreographer.getInstance()
+        val callback = object : android.view.Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
                 if (gen != tickGen.get()) return  // ★ 旧循环停止
                 if (state != PlayerState.PLAYING) return
                 val beat = getCurrentBeat()
                 onTick?.invoke(beat)
+                // ★ onTick 回调里可能已经重启了播放(AB 到 B 点 → seek(A, andPlay=true) → playFrom
+                //   自增 tickGen 并启动新循环)。此时**本(旧)回调必须立刻退出**,不能再往下走
+                //   `beat >= totalBeats` 的自然结束分支 —— 否则会把刚启动的新播放误判为"曲子放完了",
+                //   置 STOPPED 并回调 onStateChange,导致 AB 曲末循环被触发两次(实测日志:
+                //   48.809 AB trigger → playFrom gen=4,紧接 48.895 又 onEnd → gen=5)。
+                if (gen != tickGen.get()) return
                 if (beat >= totalBeats) {
                     // 自然结束
                     state = PlayerState.STOPPED
                     onStateChange?.invoke(state)
                     return
                 }
-                handler.postDelayed(this, frameMs)
+                choreographer.postFrameCallback(this)
             }
         }
-        handler.post(tick)
+        choreographer.postFrameCallback(callback)
     }
 
     fun pause() {

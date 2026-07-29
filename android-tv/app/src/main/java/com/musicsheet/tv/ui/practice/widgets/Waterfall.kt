@@ -9,6 +9,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import com.musicsheet.tv.core.model.Note
 import com.musicsheet.tv.core.model.Piece
 import com.musicsheet.tv.core.model.durationBeats
@@ -83,6 +84,11 @@ fun Waterfall(
         .graphicsLayer { this.alpha = enterAlpha.value }
     ) {
         // 半透明渐变背景(从行底透出谱子,对齐 .pa-fall linear-gradient)
+        // 【P2-3】顶部渐隐:Web .pa-fall 的 mask-image 让背景在顶部 40px 内淡出。
+        //   ★ 这里**不需要**额外 mask 层 —— FallGrad0 本身就是 0x00F8FAFD(alpha=0),
+        //     渐变从完全透明起步已等效实现了淡入,顶部天然无硬边。
+        //   (曾试过叠一层 BlendMode.DstOut 做 mask,结果把同一 window 下方已绘制的
+        //    谱面纸面一起擦掉了 —— 模拟器截图显示纸面在瀑布区顶部齐平截断,故移除。)
         if (hitY > topY) {
             drawRect(
                 brush = androidx.compose.ui.graphics.Brush.verticalGradient(
@@ -99,6 +105,9 @@ fun Waterfall(
         drawWaterfall(currentBeat.toDouble(), fallNotes, range, whiteW, handFilter, topY, hitY, size.width, fingering, key)
     }
 }
+
+/** 瀑布区顶部渐隐高度(px),对齐 Web .pa-fall mask-image: linear-gradient(transparent 0, #000 40px)。 */
+private const val FALL_MASK_H = 40f
 
 // R/L 瀑布方块渐变 Brush 常量(无 alpha——alpha 由 drawRoundRect 的 alpha 参数按方块独立设,
 // 替代原每帧每方块 new Brush.verticalGradient(含 3 个 Color.copy(alpha)))。
@@ -124,7 +133,9 @@ private fun DrawScope.drawWaterfall(
     val cornerR = 4f
     // 顶部 40px mask 渐变淡出(对齐 .pa-fall mask-image:transparent 0,#000 40px):
     // 方块 yTop 接近 topY 时透明度降到 0。maskH = 区域顶 40px 内线性淡入。
-    val maskH = 40f
+    val maskH = FALL_MASK_H
+    // 【P2-1】方块音名标签字号(对齐 .wf-note font-size:9px/700),随键宽缩放并 clamp。
+    val labelSize = (whiteW * 0.22f).coerceIn(8f, 14f)
 
     for (n in notes) {
         // 手过滤
@@ -168,8 +179,32 @@ private fun DrawScope.drawWaterfall(
             active = active,
             opacity = opacity * maskAlpha,
         )
+        // 【P2-1】方块音名标签(对齐 Web .wf-note textContent = midiName(mapped)):
+        //   白字 + 底部对齐 + 轻投影,cfixed 移调模式下显示的是**映射后**的音名(与琴键落点一致)。
+        //   仅当方块高度够放字时画(避免十六分音符等短方块被文字撑爆)。
+        val blockAlpha = opacity * maskAlpha
+        if (bh >= labelSize + 6f && blockAlpha > 0.05f) {
+            wfLabelPaint.textSize = labelSize
+            wfLabelPaint.alpha = (blockAlpha * 255f).toInt().coerceIn(0, 255)
+            drawContext.canvas.nativeCanvas.drawText(
+                blockNoteName(dispMidi), x, yTop + bh - 3f, wfLabelPaint,
+            )
+        }
     }
 }
+
+/** 方块音名 Paint(白字 700 + 轻投影,对齐 .wf-note 的 color/#fff + text-shadow)。 */
+private val wfLabelPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    textAlign = android.graphics.Paint.Align.CENTER
+    color = android.graphics.Color.WHITE
+    typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+    setShadowLayer(1f, 0f, 1f, android.graphics.Color.argb(61, 34, 40, 51))
+}
+
+/** midi → 音名(C4 / G♯4),对齐 Web waterfall.ts midiName(L163-166)。 */
+private val WF_NAMES = arrayOf("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
+private fun blockNoteName(midi: Int): String =
+    WF_NAMES[((midi % 12) + 12) % 12] + (midi / 12 - 1)
 
 private fun whiteKeysCount(range: KeyRange): Int {
     var c = 0

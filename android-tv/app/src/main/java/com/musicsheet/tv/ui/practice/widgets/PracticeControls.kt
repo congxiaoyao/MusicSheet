@@ -3,7 +3,15 @@ package com.musicsheet.tv.ui.practice.widgets
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.focusable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -58,7 +66,7 @@ private fun CtrlButton(
             .background(bgColor)
             .then(Modifier.border(1.dp, borderColor, RoundedCornerShape(10.dp)))
             .clickable(onClick = onClick)
-            .focusable(),
+            .tvFocusable(10),
         contentAlignment = Alignment.Center,
     ) {
         if (icon != null) {
@@ -67,6 +75,33 @@ private fun CtrlButton(
             Text(text, color = contentColor, fontSize = 13.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
         }
     }
+}
+
+/** 【P2-6】TV 焦点视觉:遥控器操作时必须能看出焦点在哪。
+ *  旧实现所有控件只加 `.focusable()` 而无任何反馈(LibraryScreen 反倒做了 scale+border)。
+ *  这里统一为「accent 描边 + 轻微放大」,与 ScoreCard 的 focus 规范一致。
+ *
+ *  用法:`Modifier.tvFocusable(shape)` 替代裸 `.focusable()`。
+ *  注:`graphicsLayer` 做缩放不影响布局(不挤动相邻控件),`border` 用 accent 2dp 保证远距离可见。
+ */
+@Composable
+private fun Modifier.tvFocusable(
+    cornerDp: Int = 9,
+): Modifier {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        if (focused) 1.08f else 1f,
+        tween(140), label = "tvFocusScale",
+    )
+    val shape = RoundedCornerShape(cornerDp.dp)
+    return this
+        .graphicsLayer { scaleX = scale; scaleY = scale }
+        .then(
+            if (focused) Modifier.border(2.dp, com.musicsheet.tv.ui.theme.Accent, shape)
+            else Modifier
+        )
+        .onFocusChanged { focused = it.isFocused }
+        .focusable()
 }
 
 /** 练琴页顶部控制条 —— 移植自 Web practice-controls.ts */
@@ -92,6 +127,10 @@ fun PracticeControls(
     abInterval: Double,
     abGridMarking: Boolean,
     abGridCursor: Int,
+    /** 【P1-3】网格标记阶段:false=等待标 A,true=等待标 B。用于提示文案与已标 A 高亮。 */
+    abMarkingB: Boolean = false,
+    /** 【P1-3】已标定的 A 小节(网格上用弱 accent 标出)。 */
+    abPendingA: Int? = null,
     whiteW: Float,
     onBack: () -> Unit,
     onTogglePlay: () -> Unit,
@@ -110,6 +149,8 @@ fun PracticeControls(
     onSetFingering: (com.musicsheet.tv.ui.practice.coords.FingeringMode) -> Unit,
     onSetScoreWidth: (Int) -> Unit,
     onSetWhiteW: (Float) -> Unit,
+    /** 【P0-4】调基础 BPM(40..240)。Web 的 baseBpm 每曲持久化,TV 端用设置浮层分档+步进提供入口。 */
+    onSetBaseBpm: (Int) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -125,7 +166,7 @@ fun PracticeControls(
                 .size(34.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onBack)
-                .focusable(),
+                .tvFocusable(10),
             contentAlignment = Alignment.Center,
         ) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = com.musicsheet.tv.ui.theme.Muted) }
         // 标题(16sp/700 墨色,对齐 .pr-title)
@@ -188,7 +229,7 @@ fun PracticeControls(
                         .clip(RoundedCornerShape(7.dp))
                         .background(if (selected) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
                         .clickable { onHand(hf) }
-                        .focusable()
+                        .tvFocusable(7)
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                 ) {
                     Text(label, color = if (selected) selColor else com.musicsheet.tv.ui.theme.Muted2, fontSize = 12.sp, fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Medium)
@@ -199,6 +240,8 @@ fun PracticeControls(
         MetroButton(on = metroOn, pulse = false, onClick = onMetro)
 
         // 速度调节(−/BPM/+,容器圆角11 白底边框,对齐 .pr-tempo)
+        // 【P0-4】读数改为 round(baseBpm × speed) —— 对齐 Web setBpm(base×speed) 回显。
+        //   旧实现显示裸 baseBpm 而 −/+ 调的是 speed,导致"音变快了但数字一动不动",用户以为按钮坏了。
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(11.dp))
@@ -211,13 +254,18 @@ fun PracticeControls(
         ) {
             CtrlButton(text = "−", onClick = { onSpeedChange((speed - 0.05f).coerceIn(0.4f, 1.6f)) }, modifier = Modifier.size(27.dp))
             Text(
-                "$baseBpm",
+                "${kotlin.math.round(baseBpm * speed).toInt()}",
                 color = com.musicsheet.tv.ui.theme.Ink, fontSize = 14.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
             CtrlButton(text = "+", onClick = { onSpeedChange((speed + 0.05f).coerceIn(0.4f, 1.6f)) }, modifier = Modifier.size(27.dp))
         }
         Text("bpm", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 8.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+        // 【P0-4】变速倍率提示(speed≠1 时显示 ×N,让用户知道当前读数是 base 的几倍)
+        if (kotlin.math.abs(speed - 1f) > 0.001f) {
+            Text("×${String.format("%.2f", speed)}", color = com.musicsheet.tv.ui.theme.Accent,
+                fontSize = 10.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+        }
 
         // 设置齿轮(开关浮层)
         CtrlButton(text = "设置", onClick = onToggleSettings, highlighted = settingsOpen)
@@ -248,7 +296,7 @@ fun PracticeControls(
                             .clip(RoundedCornerShape(4.dp))
                             .background(com.musicsheet.tv.ui.theme.Card)
                             .clickable { onSetAbPreset(preset) }
-                            .focusable()
+                            .tvFocusable(4)
                             .padding(horizontal = 9.dp, vertical = 3.dp),
                     ) { Text(label, color = com.musicsheet.tv.ui.theme.Ink2, fontSize = 12.sp) }
                 }
@@ -268,7 +316,7 @@ fun PracticeControls(
                             .clip(RoundedCornerShape(4.dp))
                             .background(if (selected) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
                             .clickable { onSetAbInterval(beats) }
-                            .focusable()
+                            .tvFocusable(4)
                             .padding(horizontal = 8.dp, vertical = 3.dp),
                     ) { Text("${label}拍", color = if (selected) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Muted2, fontSize = 12.sp, fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Medium) }
                 }
@@ -287,15 +335,40 @@ fun PracticeControls(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text("←→移光标 OK标A/B:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
+                Text(
+                    if (abMarkingB) "←→移光标 OK标B点:" else "←→移光标 OK标A点:",
+                    color = if (abMarkingB) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Muted,
+                    fontSize = 13.sp,
+                    fontWeight = if (abMarkingB) androidx.compose.ui.text.font.FontWeight.SemiBold
+                        else androidx.compose.ui.text.font.FontWeight.Normal,
+                )
                 (0 until totalMeasures).forEach { mi ->
                     val isCursor = mi == abGridCursor
+                    val isPendingA = abPendingA != null && mi == abPendingA
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
-                            .background(if (isCursor) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.SegBg)
+                            .background(
+                                when {
+                                    isCursor -> com.musicsheet.tv.ui.theme.Accent
+                                    isPendingA -> com.musicsheet.tv.ui.theme.AccentSoft
+                                    else -> com.musicsheet.tv.ui.theme.SegBg
+                                }
+                            )
                             .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) { Text("${mi + 1}", color = if (isCursor) Color.White else com.musicsheet.tv.ui.theme.Ink2, fontSize = 12.sp) }
+                    ) {
+                        Text(
+                            if (isPendingA && !isCursor) "A" else "${mi + 1}",
+                            color = when {
+                                isCursor -> Color.White
+                                isPendingA -> com.musicsheet.tv.ui.theme.Accent
+                                else -> com.musicsheet.tv.ui.theme.Ink2
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = if (isPendingA) androidx.compose.ui.text.font.FontWeight.Bold
+                                else androidx.compose.ui.text.font.FontWeight.Normal,
+                        )
+                    }
                 }
             }
         }
@@ -328,6 +401,22 @@ fun PracticeControls(
             ), fingering, onSetFingering)
             SegGroup("宽度", listOf(640 to "窄", 848 to "中", 1056 to "宽"), scoreWidthDp, onSetScoreWidth)
             SegGroup("键宽", listOf(24f to "小", 44f to "中", 60f to "大"), whiteW, onSetWhiteW)
+            // 【P0-4】基础 BPM 入口:−/读数/+ 步进 5，对齐 Web 每曲 baseBpm 可调 + 持久化。
+            Text("基础BPM:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(com.musicsheet.tv.ui.theme.SegBg)
+                    .padding(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                CtrlButton(text = "−", onClick = { onSetBaseBpm(baseBpm - 5) }, modifier = Modifier.size(26.dp))
+                Text("$baseBpm", color = com.musicsheet.tv.ui.theme.Ink, fontSize = 13.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 6.dp))
+                CtrlButton(text = "+", onClick = { onSetBaseBpm(baseBpm + 5) }, modifier = Modifier.size(26.dp))
+            }
         }
     }
 }
@@ -350,7 +439,7 @@ private fun <T> SegGroup(label: String, options: List<Pair<T, String>>, selected
                     .clip(RoundedCornerShape(4.dp))
                     .background(if (sel) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
                     .clickable { onSelect(value) }
-                    .focusable()
+                    .tvFocusable(4)
                     .padding(horizontal = 9.dp, vertical = 3.dp),
             ) {
                 Text(text, color = if (sel) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Muted2,
@@ -371,7 +460,7 @@ private fun AbToggleButton(on: Boolean, panelOpen: Boolean, onClick: () -> Unit)
             .background(if (active) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
             .then(if (active) Modifier.border(1.dp, com.musicsheet.tv.ui.theme.AccentSoft, RoundedCornerShape(9.dp)) else Modifier)
             .clickable(onClick = onClick)
-            .focusable()
+            .tvFocusable(9)
             .padding(horizontal = 11.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -395,7 +484,7 @@ private fun MetroButton(on: Boolean, pulse: Boolean, onClick: () -> Unit) {
             .background(if (active) com.musicsheet.tv.ui.theme.AccentSoft else androidx.compose.ui.graphics.Color.Transparent)
             .then(if (active) Modifier.border(1.dp, com.musicsheet.tv.ui.theme.AccentSoft, RoundedCornerShape(9.dp)) else Modifier)
             .clickable(onClick = onClick)
-            .focusable()
+            .tvFocusable(9)
             .padding(horizontal = 11.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -423,7 +512,7 @@ private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
             .background(com.musicsheet.tv.ui.theme.ActionDark)
             .then(if (isPlaying) Modifier.border(4.dp, com.musicsheet.tv.ui.theme.AccentRing, CircleShape) else Modifier)
             .clickable(onClick = onClick)
-            .focusable(),
+            .tvFocusable(10),
         contentAlignment = Alignment.Center,
     ) {
         if (isPlaying) {

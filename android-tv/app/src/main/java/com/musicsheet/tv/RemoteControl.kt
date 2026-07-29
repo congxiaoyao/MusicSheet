@@ -82,6 +82,42 @@ class RemoteControlReceiver : BroadcastReceiver() {
                 }
                 vm.setHandFilter(hf)
             }
+            // ── 本轮新增命令(供阶段一~三改动的模拟器校验用) ──
+            // adb shell am broadcast -a com.musicsheet.tv.CMD --es action labels --es val name|solfege|octave|none
+            "labels" -> {
+                val v = intent.getStringExtra("val") ?: "name"
+                val l = when (v.lowercase()) {
+                    "name", "音名" -> com.musicsheet.tv.ui.practice.widgets.KeyLabels.NAME
+                    "solfege", "唱名" -> com.musicsheet.tv.ui.practice.widgets.KeyLabels.SOLFEGE
+                    "octave", "八度" -> com.musicsheet.tv.ui.practice.widgets.KeyLabels.OCTAVE
+                    else -> com.musicsheet.tv.ui.practice.widgets.KeyLabels.NONE
+                }
+                vm.setKeyLabels(l)
+            }
+            // --es action fingering --es val cfixed|follow
+            "fingering" -> {
+                val v = intent.getStringExtra("val") ?: "follow"
+                vm.setFingering(
+                    if (v.lowercase().startsWith("c")) com.musicsheet.tv.ui.practice.coords.FingeringMode.CFIXED
+                    else com.musicsheet.tv.ui.practice.coords.FingeringMode.FOLLOW
+                )
+            }
+            // --es action width --ei val 640|848|1056
+            "width" -> vm.setScoreWidth(intent.getIntExtra("val", 900))
+            // --es action keyw --ei val 24|44|60
+            "keyw" -> vm.setWhiteW(intent.getIntExtra("val", 44).toFloat())
+            // --es action bpm --ei val 60..200
+            "bpm" -> vm.setBaseBpm(intent.getIntExtra("val", 100))
+            // --es action speed --ei val 40..160(百分比,即 0.4~1.6)
+            "speed" -> vm.setSpeed(intent.getIntExtra("val", 100) / 100f)
+            // --es action ab(开关 AB 循环) / --es action abpreset --es val full|first|second
+            "ab" -> vm.toggleAb()
+            "abpreset" -> vm.setAbPreset(intent.getStringExtra("val") ?: "full")
+            // --es action abinterval --ei val 0|1|2|4
+            "abinterval" -> vm.setAbInterval(intent.getIntExtra("val", 0).toDouble())
+            // --es action settings(开关设置浮层,用于截图校验设置面板)
+            "settings" -> vm.toggleSettings()
+            "abpanel" -> vm.toggleAbPanel()
         }
     }
 }

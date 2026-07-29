@@ -8,6 +8,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -45,6 +48,12 @@ import com.musicsheet.tv.ui.practice.widgets.computeSheetLayout
 // 练琴页 —— 移植自 Web practice-app.ts
 // 阶段 4:静态布局(控制条 + 谱表滚动区 + 键盘)。动画联动在阶段 6。
 
+/** 【P1-5】键盘高度(**物理像素**,对齐 Web DEFAULT_KB_HEIGHT=140 CSS px)。
+ *  口径说明:Web 视口宽 1920 CSS px 与 TV 屏幕宽 1920 物理 px 一一对应,故 Web 的 px 数值
+ *  必须当物理像素用,而非 dp —— 本机 density=2.0,若当 dp 会翻倍(280px),键盘吃掉方块区空间。
+ *  谱面滚动区底部留白由它派生(keyboardHeight + 20px)。 */
+private const val KEYBOARD_HEIGHT_PX = 140f
+
 @Composable
 fun PracticeScreen(
     viewModel: PracticeViewModel,
@@ -54,6 +63,9 @@ fun PracticeScreen(
 ) {
     LaunchedEffect(scoreId) { viewModel.load(scoreId) }
     val state by viewModel.state.collectAsState()
+    // 【P2-5】高频 beat 独立订阅 —— 与 state 解耦,顶栏/设置浮层只依赖 state(过小节才变),
+    //   只有谱面/瀑布/键盘这三个逐帧绘制的组件读 currentBeat。
+    val currentBeat by viewModel.beat.collectAsState()
     val score = state.score
 
     Box(modifier = modifier
@@ -114,10 +126,7 @@ fun PracticeScreen(
                         title = score.meta.title,
                         keyLabel = "${score.meta.key.name.wire()} 大调",
                         timeLabel = "${score.meta.time.num}/${score.meta.time.den}",
-                        currentMeasure = com.musicsheet.tv.core.model.measureOfBeat(
-                            state.currentBeat.toDouble(),
-                            com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
-                        ).coerceIn(0, score.meta.totalMeasures - 1),
+                        currentMeasure = state.currentMeasure.coerceIn(0, (score.meta.totalMeasures - 1).coerceAtLeast(0)),
                         totalMeasures = score.meta.totalMeasures,
                         playState = state.playState,
                         handFilter = state.handFilter,
@@ -134,6 +143,8 @@ fun PracticeScreen(
                         abInterval = state.abState.intervalBeats,
                         abGridMarking = state.abGridMarking,
                         abGridCursor = state.abGridCursor,
+                        abMarkingB = state.abMarkingB,
+                        abPendingA = state.abPendingA,
                         whiteW = state.whiteW,
                         onBack = onBack,
                         onTogglePlay = viewModel::togglePlay,
@@ -152,10 +163,11 @@ fun PracticeScreen(
                         onSetFingering = viewModel::setFingering,
                         onSetScoreWidth = viewModel::setScoreWidth,
                         onSetWhiteW = viewModel::setWhiteW,
+                        onSetBaseBpm = viewModel::setBaseBpm,
                     )
                     // 整体进度条(beat/totalBeats,对齐 03 §4.7 TV 增强)
                     val totalBeats = score.meta.totalMeasures * com.musicsheet.tv.core.model.beatsPerBar(score.meta.time).toFloat()
-                    val progress = if (totalBeats > 0) (state.currentBeat / totalBeats).coerceIn(0f, 1f) else 0f
+                    val progress = if (totalBeats > 0) (currentBeat / totalBeats).coerceIn(0f, 1f) else 0f
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -190,13 +202,24 @@ fun PracticeScreen(
                             )
                         }
                         val stageHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
-                        val keyboardHeightDp = 140.dp
-                        val keyboardHeightPx = with(LocalDensity.current) { keyboardHeightDp.toPx() }
-                        // 谱表(居中定宽列,可滚动)
-                        val lineWidthDp = state.scoreWidthDp.dp
+                        val stageWidthPx = with(LocalDensity.current) { maxWidth.toPx() }
+                        // 【P1-5】单位口径:Web 的 CSS px 与本机**物理像素**按 1:1 对应
+                        //   —— Web 视口宽 1920 CSS px、TV 屏幕宽 1920 物理 px,同一数值才得到同一视觉结果。
+                        //   故 whiteW=44 / keyboardHeight=140 / scoreWidth=900 全部是「Web px」语义,
+                        //   只在需要 Dp 参数的 Compose modifier 边界处用 toDp() 换算一次。
+                        //   (曾误把它们当 dp:density=2.0 的电视上 44dp=88px → 键宽翻倍、只剩 22 个键、
+                        //    键盘高 280px 吃掉方块区 —— 已由模拟器截图定位并纠正。)
+                        val whiteWPx = state.whiteW
+                        val keyboardHeightPx = KEYBOARD_HEIGHT_PX
+                        val keyboardHeightDp = with(LocalDensity.current) { KEYBOARD_HEIGHT_PX.toDp() }
+                        // 谱表(居中定宽列,可滚动)。scoreWidth 是 Web px → 转 Dp 给 Modifier.width 用。
+                        val lineWidthDp = with(LocalDensity.current) { state.scoreWidthDp.toFloat().toDp() }
                         val scrollState = rememberScrollState()
-                        val sheetLayout = remember(score, lineWidthDp) {
-                            computeSheetLayout(score, state.scoreWidthDp.toDouble() * 3.0)
+                        // 【P0-2】谱面宽度联动:直接传 scoreWidthDp(dp ≈ Web CSS px 语义)给 planSystems 做装箱,
+                        //   去掉旧的 ×3 魔法系数 —— 旧值 640..1056 ×3 = 1920..3168 全被 clamp 到 1200,
+                        //   导致装箱宽恒定、"宽度"三档只改整体缩放而不改每行小节数(与 Web 行为不一致)。
+                        val sheetLayout = remember(score, state.scoreWidthDp, state.scoreMode) {
+                            computeSheetLayout(score, state.scoreWidthDp.toDouble())
                         }
                         val density = LocalDensity.current
                         // 提词器滚动 + 行底回调链路(对齐 Web computeScrollTarget:1103 / notifyLineLayout:1219)
@@ -204,7 +227,7 @@ fun PracticeScreen(
                         var lastSysIdx by remember { mutableStateOf(-1) }
                         // 行底突跳钳制记录(对齐 practice-app.ts updateBounds 换行钳制)
                         var lastLineBottomPx by remember { mutableStateOf(0f) }
-                        val beatDouble = state.currentBeat.toDouble()
+                        val beatDouble = currentBeat.toDouble()
                         val curSysIdx = if (sheetLayout.systems.isNotEmpty()) {
                             sheetLayout.systems.indexOfFirst { beatDouble >= it.beatStart && beatDouble < it.beatEnd }
                         } else -1
@@ -256,12 +279,34 @@ fun PracticeScreen(
                             keyboardTopPx = keyboardTopPx,
                             keyboardHeightPx = keyboardHeightPx,
                         )
+                        // 【P2-4】谱面纸面撑满 stage 高度:对齐 Web .pa-score-area(top:0; bottom:0)。
+                        //   ScoreSheet 的 Box 高度 = 内容高度,短曲子时纸面下方会露出舞台渐变底、
+                        //   左右 1dp 边框戛然而止。这里把"纸面背景 + 左右边框 + 柔和投影"抽成
+                        //   一个贯穿 stage 全高的独立底层,ScoreSheet 只负责画内容(见其 paperBackground=false)。
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .width(lineWidthDp)
+                                .fillMaxHeight()
+                                .shadow(22.dp, androidx.compose.ui.graphics.RectangleShape, clip = false,
+                                    ambientColor = Color(0xFF182030), spotColor = Color(0xFF182030))
+                                .background(com.musicsheet.tv.ui.theme.ScoreAreaBg)
+                                .drawBehind {
+                                    // 仅左右两条 1dp 竖边框(不画上下),对齐 Web border-left/right
+                                    val bw = 1.dp.toPx()
+                                    val bc = com.musicsheet.tv.ui.theme.ScoreAreaBorder
+                                    drawRect(bc, androidx.compose.ui.geometry.Offset(0f, 0f),
+                                        androidx.compose.ui.geometry.Size(bw, size.height))
+                                    drawRect(bc, androidx.compose.ui.geometry.Offset(size.width - bw, 0f),
+                                        androidx.compose.ui.geometry.Size(bw, size.height))
+                                },
+                        )
                         Column(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .fillMaxSize()
                                 .verticalScroll(scrollState)
-                                .padding(top = topPadDp, bottom = 160.dp),
+                                .padding(top = topPadDp, bottom = keyboardHeightDp + 20.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             ScoreSheet(
@@ -269,12 +314,14 @@ fun PracticeScreen(
                                 lineWidthDp = lineWidthDp,
                                 sheetLayout = sheetLayout,
                                 mode = state.scoreMode,
-                                currentBeat = state.currentBeat,
+                                currentBeat = currentBeat,
                                 seekMode = state.seekMode,
                                 cursorMeasure = state.cursorMeasure,
                                 abSelection = state.abState.selection,
                                 scrollOffsetPx = scrollState.value.toFloat(),
                                 viewportHeightPx = stageHeightPx,
+                                // 纸面背景/边框/投影已由上面的全高底层承担,内容层不再重复画。
+                                paperBackground = false,
                             )
                         }
 
@@ -288,8 +335,13 @@ fun PracticeScreen(
                         val allMidis = remember(score) {
                             (treblePiece.notes + bassPiece.notes).mapNotNull { it.midi }
                         }
-                        val range = remember(allMidis) { computeAutoRange(allMidis) }
-                        val whiteW = state.whiteW
+                        val range = remember(allMidis, stageWidthPx, state.whiteW) {
+                            // 【P0-1】键盘铺满容器:computeAutoRange 只作兜底建议值,
+                            //   真实 range 由 fitKeyRange 按 stage 宽 + 键宽算出(对齐 Web applyKeyWidth)。
+                            val fallback = computeAutoRange(allMidis)
+                            com.musicsheet.tv.ui.practice.coords.fitKeyRange(stageWidthPx, whiteWPx, fallback)
+                        }
+                        val whiteW = whiteWPx
                         val fallNotes = remember(treblePiece, bassPiece) {
                             parseFallNotes(treblePiece, bassPiece)
                         }
@@ -311,13 +363,13 @@ fun PracticeScreen(
                             HandFilter.RIGHT -> 'R'
                             HandFilter.LEFT -> 'L'
                         }
-                        val activeKeys = remember(state.currentBeat, staffs, handFilterChar, state.fingering, score, state.refreshTick) {
+                        val activeKeys = remember(currentBeat, staffs, handFilterChar, state.fingering, score, state.refreshTick) {
                             com.musicsheet.tv.ui.practice.coords.computeActiveMidis(
-                                state.currentBeat.toDouble(), staffs, handFilterChar
+                                currentBeat.toDouble(), staffs, handFilterChar
                             ).mapNotNull { an ->
                                 // 应用指法映射:cfixed 时把原始 midi 映射到 C 调白键位置
                                 val sel = staffs.find { it.hand == an.hand }
-                                val noteIdx = sel?.let { com.musicsheet.tv.ui.practice.coords.noteIndexAtBeat(state.currentBeat.toDouble(), it.starts, it.notes) } ?: -1
+                                val noteIdx = sel?.let { com.musicsheet.tv.ui.practice.coords.noteIndexAtBeat(currentBeat.toDouble(), it.starts, it.notes) } ?: -1
                                 val note = sel?.notes?.getOrNull(noteIdx)
                                 val mapped = if (note != null) {
                                     com.musicsheet.tv.ui.practice.coords.highlightMidi(note, score.meta.key, state.fingering)
@@ -328,7 +380,7 @@ fun PracticeScreen(
 
                         // 瀑布 Overlay:浮层式,上边界=当前行底,下边界=键盘顶(对齐 Web .pa-fall)
                         Waterfall(
-                            currentBeat = state.currentBeat,
+                            currentBeat = currentBeat,
                             fallNotes = fallNotes,
                             range = range,
                             whiteW = whiteW,

@@ -21,6 +21,11 @@ object PracticePrefs {
     private val KEY_SCORE_MODE = stringPreferencesKey("score_mode")
     private val KEY_HAND_FILTER = stringPreferencesKey("hand_filter")
     private val KEY_WHITE_W = floatPreferencesKey("white_w")
+    // 【P1-4】补齐 Web localStorage practiceSettings 的全部字段(labels/fingering/scoreWidth)。
+    //   旧实现 setKeyLabels/setFingering/setScoreWidth/setWhiteW 只改内存,退出重进设置全丢。
+    private val KEY_KEY_LABELS = stringPreferencesKey("key_labels")
+    private val KEY_FINGERING = stringPreferencesKey("fingering")
+    private val KEY_SCORE_WIDTH = intPreferencesKey("score_width")
 
     data class GlobalPrefs(
         val baseBpm: Int = 100,
@@ -28,6 +33,9 @@ object PracticePrefs {
         val scoreMode: String = "STAFF",
         val handFilter: String = "BOTH",
         val whiteW: Float = 44f,
+        val keyLabels: String = "NAME",
+        val fingering: String = "FOLLOW",
+        val scoreWidth: Int = 900,
     )
 
     fun globalFlow(context: Context): Flow<GlobalPrefs> =
@@ -38,6 +46,9 @@ object PracticePrefs {
                 scoreMode = p[KEY_SCORE_MODE] ?: "STAFF",
                 handFilter = p[KEY_HAND_FILTER] ?: "BOTH",
                 whiteW = p[KEY_WHITE_W] ?: 44f,
+                keyLabels = p[KEY_KEY_LABELS] ?: "NAME",
+                fingering = p[KEY_FINGERING] ?: "FOLLOW",
+                scoreWidth = p[KEY_SCORE_WIDTH] ?: 900,
             )
         }
 
@@ -55,6 +66,19 @@ object PracticePrefs {
 
     suspend fun saveHandFilter(context: Context, hf: String) {
         context.practicePrefs.edit { it[KEY_HAND_FILTER] = hf }
+    }
+    // 【P1-4】新增:键宽/标注/指法/谱面宽度 持久化(补齐 Web practiceSettings 全字段)
+    suspend fun saveWhiteW(context: Context, w: Float) {
+        context.practicePrefs.edit { it[KEY_WHITE_W] = w }
+    }
+    suspend fun saveKeyLabels(context: Context, labels: String) {
+        context.practicePrefs.edit { it[KEY_KEY_LABELS] = labels }
+    }
+    suspend fun saveFingering(context: Context, f: String) {
+        context.practicePrefs.edit { it[KEY_FINGERING] = f }
+    }
+    suspend fun saveScoreWidth(context: Context, w: Int) {
+        context.practicePrefs.edit { it[KEY_SCORE_WIDTH] = w }
     }
 
     // 每曲 BPM(对齐 Web musicsheet:practice:bpm:{scoreId})

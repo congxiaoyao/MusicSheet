@@ -86,3 +86,45 @@ fun computeAutoRange(midiNotes: Collection<Int>): KeyRange {
     val high = whiteKeyOffset(CENTER_C, wing)
     return KeyRange(low, high)
 }
+
+/** 88 键钢琴的白键数(A0..C8)。键数封顶值。 */
+private const val MAX_WHITE = 52
+/** 88 键 MIDI 边界(A0=21, C8=108)。 */
+private const val PIANO_LOW = 21
+private const val PIANO_HIGH = 108
+
+/**
+ * 【P0-1】按容器宽度把键盘"铺满"—— 严格移植 Web keyboard.ts applyKeyWidth(L388-416)。
+ *
+ * Web 的真实行为:`computeAutoRange`(= whiteKeyRange)只是**初始建议值**,
+ * buildKeyboard 在 rAF 后一定会调 applyKeyWidth(whiteW) 用容器宽重算 range,使键盘铺满容器。
+ * 之前 Android 只用 computeAutoRange 就定死 range → 键盘比容器窄一大截(左右留白),
+ * 且 midiToX 依赖同一 range → 方块横轴与 Web 全不一致。
+ *
+ * 算法:
+ * 1. 期望键数 = ceil(容器宽 / 键宽);> 52 则封顶 52(全 88 键)。
+ * 2. 以 CENTER_C 为中心对称展开:half = floor((n-1)/2),low = offset(C4, -half),high = offset(C4, n-1-half)。
+ * 3. clamp 到 [21,108],撞边界向另一侧补齐键数。
+ *
+ * @param containerWidthPx 键区容器宽(px);<=0 时退回 [fallback]
+ * @param whiteW 白键宽(px)
+ * @param fallback 容器宽不可用时的兜底 range(一般传 computeAutoRange 的结果)
+ */
+fun fitKeyRange(containerWidthPx: Float, whiteW: Float, fallback: KeyRange): KeyRange {
+    if (containerWidthPx <= 0f || whiteW <= 0f) return fallback
+    var whiteCount = kotlin.math.ceil(containerWidthPx / whiteW).toInt().coerceAtLeast(1)
+    if (whiteCount > MAX_WHITE) whiteCount = MAX_WHITE
+    val half = (whiteCount - 1) / 2
+    var low = whiteKeyOffset(CENTER_C, -half)
+    var high = whiteKeyOffset(CENTER_C, whiteCount - 1 - half)
+    if (low < PIANO_LOW) {
+        low = PIANO_LOW
+        high = whiteKeyOffset(low, whiteCount - 1)
+        if (high > PIANO_HIGH) high = PIANO_HIGH
+    } else if (high > PIANO_HIGH) {
+        high = PIANO_HIGH
+        low = whiteKeyOffset(high, -(whiteCount - 1))
+        if (low < PIANO_LOW) low = PIANO_LOW
+    }
+    return KeyRange(low, high)
+}

@@ -114,17 +114,47 @@ fun Keyboard(
                         topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH),
                         style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
                     drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = isRight)
+                    // ★ glow 整键重填会覆盖静态层画好的键面标注 —— 必须重绘一次。
+                    //   用 active 专用深色(ACTIVE_KEY_LABEL_COLOR),在 glow 渐变底上比原灰色更清晰。
+                    //   (模拟器截图证据:点亮的 F2 键标注消失,而相邻未点亮键标注正常。)
+                    if (labels != KeyLabels.NONE) {
+                        drawKeyLabelToCanvas(drawContext.canvas.nativeCanvas, midi,
+                            x + whiteW / 2f, h, whiteW, labels, key, railPx, active = true)
+                    }
                 }
                 // ★ 有 active 白键时,白键 glow 整键重填会盖住黑键——需把黑键重画一遍压住白键边缘
                 //   (黑键应始终在白键之上,对齐真实钢琴视觉)。仅在需要时执行,避免无 active 时的开销。
-                if (hasActiveWhite) {
+                //   ★ 性能:只重画**与 active 白键横向相交**的黑键(每个白键最多牵连左右 2 个),
+                //     而非全部 ~30 个黑键 —— 后者会带来每帧 30 次 drawRect + 30 次 drawText 的无谓开销
+                //     (软件渲染的 TV/模拟器上尤其明显)。
+                val dirtyBlacks = if (hasActiveWhite) {
+                    val bw = blackKeyWidth(whiteW)
+                    blackKeys(range).filter { bm ->
+                        val bx = offsetX + midiToX(bm, range, whiteW) - bw / 2f
+                        activeMap.keys.any { am ->
+                            if (!com.musicsheet.tv.ui.practice.coords.isWhite(am)) false
+                            else {
+                                val wx = offsetX + midiToX(am, range, whiteW) - whiteW / 2f
+                                // 区间相交判定:[bx, bx+bw] ∩ [wx, wx+whiteW]
+                                bx < wx + whiteW && bx + bw > wx
+                            }
+                        }
+                    }
+                } else emptyList()
+                if (dirtyBlacks.isNotEmpty()) {
                     val blackKeyPaint = gradientPaint(
                         intArrayOf(0xFF242A36.toInt(), 0xFF171C25.toInt(), 0xFF0F131B.toInt()),
                         floatArrayOf(0f, 0.82f, 1f), railPx, (h - railPx) * 0.62f)
                     val blackBotInsetPaint = alphaGradientPaint(0x000000, KB_BASE_BOT_ALPHA,
                         railPx + (h - railPx) * 0.62f - 4f, 4f)
+                    // ★ 必需传 labels/key —— 本次重画会覆盖静态 bitmap 上这些黑键的区域,
+                    //   不重绘文字就会把它们的标注抹掉。
+                    //   (这正是模拟器像素探针发现"黑键无标注"的根因:探针在黑键中心列只读到
+                    //    纯渐变色 26,32,41→11,15,22,零标注像素 —— 因为只要有白键点亮,
+                    //    这里就会用无文字版本重画黑键。)
                     drawBlackKeysBaseToCanvas(drawContext.canvas.nativeCanvas,
-                        range, whiteW, offsetX, railPx, h, blackKeyPaint, blackBotInsetPaint)
+                        range, whiteW, offsetX, railPx, h, blackKeyPaint, blackBotInsetPaint,
+                        labels, key, activeMidis = activeMap.keys, only = dirtyBlacks)
                 }
                 val blackW = blackKeyWidth(whiteW)
                 val blackH = (h - railPx) * 0.62f
@@ -146,13 +176,15 @@ fun Keyboard(
                     drawBlackKeyGlow(x, railPx, blackW, blackH, isRight = isRight)
                 }
                 // 3. metroPulse 判定线
-                val hitColor = if (metroPulse) com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.92f)
-                    else com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.34f)
-                val hitY = railPx * 0.5f
-                drawLine(hitColor,
-                    start = Offset(this.size.width * 0.025f, hitY),
-                    end = Offset(this.size.width * 0.975f, hitY),
-                    strokeWidth = railPx)
+                //   【P2-2】对齐 Web .pr-hit:默认 opacity:0(不可见),仅 .pulse 时亮起。
+                //   旧实现无论如何都画 alpha=0.34 的线 → 键盘顶多了一条 Web 上不存在的常亮蓝线。
+                if (metroPulse) {
+                    val hitY = railPx * 0.5f
+                    drawLine(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.92f),
+                        start = Offset(this.size.width * 0.025f, hitY),
+                        end = Offset(this.size.width * 0.975f, hitY),
+                        strokeWidth = railPx)
+                }
             }
         }
     }
@@ -226,11 +258,12 @@ private fun recordStaticKeyboardToCanvas(
             keyboardFillPaint.solidColor(android.graphics.Color.argb(102, 0x4F, 0x78, 0xC9))
             canvas.drawCircle(x + whiteW / 2f, height - 12f, 3f, keyboardFillPaint)
         }
-        drawKeyLabelToCanvas(canvas, midi, x + whiteW / 2f, height, whiteW, labels, key)
+        drawKeyLabelToCanvas(canvas, midi, x + whiteW / 2f, height, whiteW, labels, key, railPx)
     }
 
-    // ── 黑键(基础态)──复用 drawBlackKeysBaseToCanvas
-    drawBlackKeysBaseToCanvas(canvas, range, whiteW, offsetX, railPx, height, blackKeyPaint, blackBotInsetPaint)
+    // ── 黑键(基础态 + 标注)──复用 drawBlackKeysBaseToCanvas
+    drawBlackKeysBaseToCanvas(canvas, range, whiteW, offsetX, railPx, height,
+        blackKeyPaint, blackBotInsetPaint, labels, key)
 }
 
 /**
@@ -244,10 +277,15 @@ private fun drawBlackKeysBaseToCanvas(
     canvas: android.graphics.Canvas,
     range: KeyRange, whiteW: Float, offsetX: Float, railPx: Float, height: Float,
     blackKeyPaint: android.graphics.Paint, blackBotInsetPaint: android.graphics.Paint,
+    labels: KeyLabels? = null, key: KeySig? = null,
+    /** 当前点亮的黑键(仅影响标注颜色；glow 本体由调用方在之后重填)。 */
+    activeMidis: Set<Int>? = null,
+    /** 只画这些黑键(null = 全部)。动态层重画时只需处理与 active 白键横向相交的少数黑键。 */
+    only: List<Int>? = null,
 ) {
     val blackW = blackKeyWidth(whiteW)
     val blackH = (height - railPx) * 0.62f
-    for (midi in blackKeys(range)) {
+    for (midi in (only ?: blackKeys(range))) {
         val x = offsetX + midiToX(midi, range, whiteW) - blackW / 2f
         drawDropShadowNative(canvas, x, railPx, blackW, blackH,
             0x000000, KB_BASE_DROP_BLUR, KB_BASE_DROP_DY, 0.23f, layers = 2)
@@ -257,44 +295,93 @@ private fun drawBlackKeysBaseToCanvas(
         canvas.drawRect(x, railPx + blackH - 4f, x + blackW, railPx + blackH, blackBotInsetPaint)
         keyboardFillPaint.solidColor(android.graphics.Color.argb(20, 0xFF, 0xFF, 0xFF))
         canvas.drawRect(x, railPx, x + blackW, railPx + 1f, keyboardFillPaint)
+        // 【P0-3】黑键也要标注(对齐 Web appendLabel 对白键/黑键无差别处理)。
+        //   仅当传入 labels/key 时执行——动态层重画黑键(压住 active 白键 glow)时不需重绘文字。
+        if (labels != null && key != null) {
+            drawKeyLabelToCanvas(canvas, midi, x + blackW / 2f, height, whiteW, labels, key, railPx,
+                active = activeMidis?.contains(midi) == true)
+        }
     }
 }
 
-/** 白键音名(pc → name)。对齐 Web NAMES_SHARP 的白键项(keyboard.ts midiName)。 */
-private val WHITE_NAME: Map<Int, String> = mapOf(
-    0 to "C", 2 to "D", 4 to "E", 5 to "F", 7 to "G", 9 to "A", 11 to "B",
-)
+/** 12 音级音名(含黑键升号),对齐 Web keyboard.ts NAMES_SHARP。 */
+private val NAMES_SHARP = arrayOf("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
+
+/** 唱名音节,对齐 Web keyboard.ts SOLFEGE_SYLLABLES。 */
+private val SOLFEGE_SYLLABLES = arrayOf("do", "re", "mi", "fa", "sol", "la", "si")
 
 /** 标签字号随键宽缩放(对齐 Web CSS 字号 ~键宽的 0.28)。clamp [9,16]。 */
 private fun labelTextSize(whiteW: Float): Float = (whiteW * 0.28f).coerceIn(9f, 16f)
 
-/** 原生 Canvas 版的 drawKeyLabel(只标基础态,用 dim paint)。 */
+/**
+ * 原生 Canvas 版的 drawKeyLabel(只标基础态,用 dim paint)。
+ *
+ * 【P0-3】三种模式严格对齐 Web keyboard.ts appendLabel(L223-237):
+ * - NAME:**每个键(含黑键)** 都标 `name+octave`(C4 / C♯4 / D4…)。旧实现只查白键表,黑键无标注。
+ * - OCTAVE:**每个** C 键标 `C{octave}`。旧实现只在 midi==60||72 标,导致只有两个八度有标。
+ * - SOLFEGE:标唱名**音节**(do/re/mi,黑键带 ♯/♭ 前缀)。旧实现标的是简谱数字 1..7,文案完全不同。
+ */
 private fun drawKeyLabelToCanvas(
     canvas: android.graphics.Canvas, midi: Int, cx: Float, height: Float, whiteW: Float,
-    labels: KeyLabels, key: KeySig,
+    labels: KeyLabels, key: KeySig, railPx: Float, active: Boolean = false,
 ) {
     if (labels == KeyLabels.NONE) return
-    val pc = midi % 12
+    val pc = ((midi % 12) + 12) % 12
     val octave = midi / 12 - 1
-    labelPaintDim.textSize = labelTextSize(whiteW)  // 字号随键宽动态
+    val isBlackKey = !com.musicsheet.tv.ui.practice.coords.isWhite(midi)
+    labelPaintDim.textSize = labelTextSize(whiteW)
+    // 黑键标注画在黑键内(底部偏上),用浅色以在深底上可读；白键标注画在白键底部。
+    val baseY = if (isBlackKey) blackLabelBaselineY(height, railPx) else height - 4f
+    labelPaintDim.color = when {
+        active -> ACTIVE_KEY_LABEL_COLOR
+        isBlackKey -> BLACK_KEY_LABEL_COLOR
+        else -> WHITE_KEY_LABEL_COLOR
+    }
     when (labels) {
         KeyLabels.NAME -> {
-            // 对齐 Web:每个白键都标 name+octave(如 C4/D4/E4…),非只标 C
-            val nm = WHITE_NAME[pc]
-            if (nm != null) canvas.drawText("$nm$octave", cx, height - 4f, labelPaintDim)
+            // 对齐 Web:每个键(白键+黑键)都标 name+octave
+            canvas.drawText("${NAMES_SHARP[pc]}$octave", cx, baseY, labelPaintDim)
         }
         KeyLabels.OCTAVE -> {
-            if (pc == 0 && (midi == 60 || midi == 72)) canvas.drawText("C$octave", cx, height - 4f, labelPaintDim)
+            // 对齐 Web:每个 C 键都标(不限于 C4/C5)
+            if (pc == 0) canvas.drawText("C$octave", cx, baseY, labelPaintDim)
         }
         KeyLabels.SOLFEGE -> {
-            val note = com.musicsheet.tv.core.model.Note(midi, com.musicsheet.tv.core.model.DurationValue.QUARTER)
-            val jp = noteToJianpu(note, key)
-            if (jp != null && jp.digit != 0) {
-                canvas.drawText(jp.digit.toString(), cx, height - 4f, labelPaintDim)
-            }
+            val sf = midiSolfege(midi, key)
+            if (sf.isNotEmpty()) canvas.drawText(sf, cx, baseY, labelPaintDim)
         }
         else -> {}
     }
+}
+
+/** 白键标注色(对齐 Web .kb-klabel 的灰)。 */
+private const val WHITE_KEY_LABEL_COLOR = 0xFF7D8796.toInt()
+/** 黑键标注色(深底上需浅色才可读)。 */
+private const val BLACK_KEY_LABEL_COLOR = 0xFFB8C0CC.toInt()
+/** active(点亮)键的标注色 —— glow 渐变底上需更深/更实才看得清。 */
+private const val ACTIVE_KEY_LABEL_COLOR = 0xFF2A3342.toInt()
+
+/** 黑键标注基线 y。blackBot = railPx + (height-railPx)*0.62,标注贴黑键底部内侧 5px。 */
+private fun blackLabelBaselineY(height: Float, railPx: Float): Float {
+    val blackBot = railPx + (height - railPx) * 0.62f
+    return blackBot - 5f
+}
+
+/**
+ * midi → 首调唱名(do/re/mi,黑键带 ♯/♭ 前缀)。
+ * 严格对齐 Web keyboard.ts midiSolfege(L66-71):noteToJianpu 取 digit + accidental,
+ * digit 映射到 SOLFEGE_SYLLABLES,accidental 前置 ♯/♭ 字形。
+ */
+private fun midiSolfege(midi: Int, key: KeySig): String {
+    val note = com.musicsheet.tv.core.model.Note(midi, com.musicsheet.tv.core.model.DurationValue.QUARTER)
+    val jp = noteToJianpu(note, key) ?: return ""
+    if (jp.digit == 0) return ""
+    val acc = when (jp.accidental) {
+        com.musicsheet.tv.core.model.Accidental.SHARP -> "♯"
+        com.musicsheet.tv.core.model.Accidental.FLAT -> "♭"
+        else -> ""
+    }
+    return acc + SOLFEGE_SYLLABLES[jp.digit - 1]
 }
 
 /** 原生 Canvas 版 drawDropShadow 的独立 paint(避免与渐变 paint 共享导致 shader 状态污染)。 */
