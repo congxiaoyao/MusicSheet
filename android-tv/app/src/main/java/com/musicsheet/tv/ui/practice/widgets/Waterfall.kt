@@ -155,17 +155,17 @@ private fun DrawScope.drawWaterfall(
         val w = noteWidth(dispMidi, whiteW)
         // 不透明度
         val opacity = if (dist >= 0) {
-            minOf(1f, 1f - dist * 0.13f)  // 未来淡入
+            minOf(1f, 1f - dist * 0.16f)  // 未来淡入
         } else {
             maxOf(0f, 1f - (-dist / n.duration.toFloat()))  // 过去淡出
         }
         // 顶部 mask:方块顶端在 [topY, topY+maskH] 内线性淡入(从乐谱行底冒出)
         val maskAlpha = if (yTop < topY + maskH) {
-            ((yTop - topY) / maskH).coerceIn(0f, 1f)
+            (0.22f + ((yTop - topY) / maskH).coerceIn(0f, 1f) * 0.78f).coerceIn(0f, 1f)
         } else 1f
         // 命中态
         val active = dist <= 0 && dist > -n.duration.toFloat()
-        val scale = if (active) 1.04f else 1.0f
+        val scale = 1.0f
 
         // 画方块(渐变背景 + 圆角 6/6/2/2 + 三重阴影,对齐 waterfall.css .wf-note)
         // x 是白键/黑键中心(offsetX+midiToX),drawWaterfallBlock 的 x 是左上角,故需 -drawW/2 居中。

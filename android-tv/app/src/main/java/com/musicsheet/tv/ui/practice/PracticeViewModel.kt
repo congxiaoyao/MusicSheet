@@ -157,6 +157,8 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
             // 注:经 emulator bisect 验证,该重置只在自然结束(beat 达 totalBeats)时触发,
             //   不会在播放中把 currentBeat 钉死(播放卡顿是 AudioTrack 阻塞的预存问题,与此无关)。
             if (ps == PlayerState.STOPPED) {
+                releaseWakeLock()
+                synth.stop()
                 publishBeat(0.0)
                 _state.value = _state.value.copy(
                     playState = playState,
@@ -526,7 +528,7 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
                 val trebleP = rangeToPiece(score, 0, score.meta.totalMeasures, ActiveStaff.TREBLE)
                 val bassP = rangeToPiece(score, 0, score.meta.totalMeasures, ActiveStaff.BASS)
                 player.setScore(trebleP, bassP)
-                player.setBpm(bpm.toDouble())
+                player.setBpm(bpm.toDouble() * _state.value.speed)
                 Log.i(TAG, "loaded scoreId=$scoreId totalBeats=${player.getTotalBeats()} bpm=$bpm mode=$mode")
             } catch (e: Exception) {
                 Log.e(TAG, "load failed", e)

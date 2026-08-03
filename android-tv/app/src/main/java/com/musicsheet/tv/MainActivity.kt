@@ -103,10 +103,11 @@ fun AppRoot(modifier: Modifier = Modifier) {
             }
             is Screen.Practice -> {
                 val vm: PracticeViewModel = viewModel(key = "practice_${screen.scoreId}")
-                // 设置全局 VM 引用供广播接收器使用
-                androidx.compose.runtime.DisposableEffect(Unit) {
+                // 设置全局 VM 引用供广播接收器使用。切曲时 AnimatedContent 可能短暂同时保留新旧 Practice，
+                // 旧页面 dispose 不能无条件清空新页面刚写入的 vm，否则后续 play/settings 广播会误判“不在练琴页”。
+                androidx.compose.runtime.DisposableEffect(vm) {
                     RemoteControl.vm = vm
-                    onDispose { RemoteControl.vm = null }
+                    onDispose { if (RemoteControl.vm === vm) RemoteControl.vm = null }
                 }
                 PracticeScreen(
                     viewModel = vm,

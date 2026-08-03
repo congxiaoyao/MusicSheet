@@ -16,8 +16,8 @@ data class ActiveStaffInput(
     val hand: Char,  // 'R' 或 'L'
 )
 
-/** 活跃音(midi + 手) */
-data class ActiveNote(val midi: Int, val hand: Char)
+/** 活跃音(midi + 手 + 原始 Note；键盘指法映射必须用每个音自己的 accidental/chord 信息) */
+data class ActiveNote(val midi: Int, val hand: Char, val note: Note)
 
 /** 算 beat 落在哪个音(数组内局部 idx)。-1 = 不在任何音发声区间内。 */
 fun noteIndexAtBeat(beat: Double, starts: List<Double>, notes: List<Note>): Int {
@@ -31,17 +31,21 @@ fun noteIndexAtBeat(beat: Double, starts: List<Double>, notes: List<Note>): Int 
 }
 
 /** 和弦扩展:同 chordId 的音都收集 */
-fun collectChordMidis(notes: List<Note>, idx: Int): List<Int> {
+fun collectChordNotes(notes: List<Note>, idx: Int): List<Note> {
     if (idx < 0 || idx >= notes.size) return emptyList()
     val head = notes[idx]
     if (head.midi == null) return emptyList()
-    if (head.chordId == null) return listOf(head.midi)
-    val out = mutableListOf<Int>()
+    if (head.chordId == null) return listOf(head)
+    val out = mutableListOf<Note>()
     for (n in notes) {
-        if (n.chordId == head.chordId && n.midi != null) out.add(n.midi)
+        if (n.chordId == head.chordId && n.midi != null) out.add(n)
     }
     return out
 }
+
+/** 和弦扩展:同 chordId 的音都收集 */
+fun collectChordMidis(notes: List<Note>, idx: Int): List<Int> =
+    collectChordNotes(notes, idx).mapNotNull { it.midi }
 
 /** controller 每帧算当前正在响的原始 midi 集合(带左右手) */
 fun computeActiveMidis(
@@ -52,9 +56,19 @@ fun computeActiveMidis(
     val out = mutableListOf<ActiveNote>()
     for (st in staffs) {
         if (handFilter != 'B' && st.hand != handFilter) continue
-        val idx = noteIndexAtBeat(beat, st.starts, st.notes)
-        for (midi in collectChordMidis(st.notes, idx)) {
-            out.add(ActiveNote(midi, st.hand))
+        val n = minOf(st.starts.size, st.notes.size)
+        for (i in 0 until n) {
+            val note = st.notes[i]
+            val midi = note.midi ?: continue
+            val start = st.starts[i]
+            if (start > beat + BEAT_EPS) break
+            val dur = durationBeats(note)
+            // 必须和 Waterfall active 判定同源：dist <= 0 && dist > -duration
+            // 等价于 beat ∈ [start, start + duration)。不能只取第一个 noteIndexAtBeat，
+            // 因为同拍/重叠音未必都有同一个 chordId，逐音扫描才能保证方块到键盘就亮。
+            if (beat >= start - BEAT_EPS && beat < start + dur - BEAT_EPS) {
+                out.add(ActiveNote(midi, st.hand, note))
+            }
         }
     }
     return out

@@ -127,7 +127,11 @@ fun planSystems(
         val bandOverlap = tBandBottom + 4.0 - bassTopAbs  // 4px 安全间距
         if (bandOverlap > 0) bassTranslateY += bandOverlap
         // 行高 = bassTranslateY + bBot(对齐 Web :716)。bBot = bass.staffBottom + 加线余量(ss*2)
-        val totalHeight = bassTranslateY + bassLayout.staffBottom + ss * 2.0
+        val totalHeight = maxOf(
+            bassTranslateY + bassLayout.staffBottom + ss * 3.2,
+            bassTranslateY + bassLayout.staffBottom + bassBandOff +
+                com.musicsheet.tv.render.jianpu.maxDownExtentForBand(bassPiece) + ss * 1.4
+        )
 
         val yTop = if (systems.isEmpty()) 0.0 else systems.last().let { it.yTop + it.height + SYSTEM_GAP }
         // #4 staffTopY 含 viewBoxYOffset(对齐 Web trebleStaffTopY = -tTop + staffTop = viewBoxYOffset + staffTop)

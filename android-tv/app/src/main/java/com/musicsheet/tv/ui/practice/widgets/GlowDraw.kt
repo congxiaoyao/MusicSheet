@@ -25,23 +25,23 @@ import com.musicsheet.tv.ui.theme.Accent
 // ── 瀑布方块阴影常量(对齐 waterfall.css:57-75)──
 private const val WF_DROP_BLUR = 11f
 private const val WF_DROP_DY = 4f
-private const val WF_DROP_ALPHA = 0.18f
-private const val WF_TOP_EDGE_ALPHA = 0.24f       // inset 0 1px 0 rgba(255,255,255,.24)
+private const val WF_DROP_ALPHA = 0.135f
+private const val WF_TOP_EDGE_ALPHA = 0.18f       // inset 0 1px 0 rgba(255,255,255,.24)
 private const val WF_BOT_EDGE_W = 2f              // inset 0 -2px 0
 private const val WF_BOT_EDGE_ALPHA = 0.18f
 private const val WF_ACTIVE_DROP_BLUR = 18f       // 0 7px 18px
 private const val WF_ACTIVE_DROP_DY = 7f
-private const val WF_ACTIVE_DROP_ALPHA_R = 0.25f
-private const val WF_ACTIVE_DROP_ALPHA_L = 0.23f
+private const val WF_ACTIVE_DROP_ALPHA_R = 0.20f
+private const val WF_ACTIVE_DROP_ALPHA_L = 0.19f
 
 // ── 琴键 inset 阴影常量(对齐 keyboard.css:135-156)──
 // 白键 glow 顶内凹
 private const val KW_TOP_INSET_H = 10f            // inset 0 5px 10px → 高 10px 渐变
-private const val KW_TOP_INSET_ALPHA_R = 0.22f    // rgba(49,91,157,.22)
-private const val KW_TOP_INSET_ALPHA_L = 0.23f    // rgba(143,63,45,.23)
-private const val KW_BOT_EDGE_ALPHA_R = 0.22f     // inset 0 -1px 0 rgba(49,91,157,.22)
-private const val KW_BOT_EDGE_ALPHA_L = 0.17f     // inset 0 -2px 0 rgba(169,85,56,.17)
-private const val KW_OUTER_RING_ALPHA_R = 0.10f   // 0 0 0 1px rgba(79,120,201,.1)
+private const val KW_TOP_INSET_ALPHA_R = 0.24f    // rgba(49,91,157,.22)
+private const val KW_TOP_INSET_ALPHA_L = 0.17f    // rgba(143,63,45,.23)
+private const val KW_BOT_EDGE_ALPHA_R = 0.24f     // inset 0 -1px 0 rgba(49,91,157,.22)
+private const val KW_BOT_EDGE_ALPHA_L = 0.13f     // inset 0 -2px 0 rgba(169,85,56,.17)
+private const val KW_OUTER_RING_ALPHA_R = 0.16f   // 0 0 0 1px rgba(79,120,201,.1)
 private const val KW_OUTER_RING_ALPHA_L = 0.09f   // 0 0 0 1px rgba(188,96,68,.09)
 // 黑键 glow 多重 inset
 private const val KB_TOP_INSET_H = 9f             // inset 0 6px 9px
@@ -141,20 +141,20 @@ fun DrawScope.drawWaterfallBlock(
 
     // active:白圈2px + 彩圈4px(对齐 .wf-note.R.active box-shadow)
     if (active) {
-        // 白圈 0 0 0 2px rgba(255,255,255,.88)
+        // 白圈 0 0 0 2px rgba(255,255,255,.88) —— 外扩绘制,不要吃掉方块本体边缘。
         drawRoundRect(
             color = Color.White.copy(alpha = 0.88f * opacity),
-            topLeft = Offset(x, yTop),
-            size = Size(w, h),
-            cornerRadius = cornerR,
+            topLeft = Offset(x - 1f, yTop - 1f),
+            size = Size(w + 2f, h + 2f),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(7f, 3f),
             style = Stroke(width = 2f),
         )
-        // 彩圈 0 0 0 4px rgba(base,.2)(=外扩 2px)
+        // 彩圈 0 0 0 4px rgba(base,.2)
         drawRoundRect(
             color = baseColor.copy(alpha = 0.2f * opacity),
-            topLeft = Offset(x - 2f, yTop - 2f),
-            size = Size(w + 4f, h + 4f),
-            cornerRadius = androidx.compose.ui.geometry.CornerRadius(8f, 4f),
+            topLeft = Offset(x - 3f, yTop - 3f),
+            size = Size(w + 6f, h + 6f),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(9f, 5f),
             style = Stroke(width = 2f),
         )
     }
@@ -200,7 +200,7 @@ fun DrawScope.drawWhiteKeyGlow(
     )
     // ③ 外框 0 0 0 1px rgba(base,.1)
     drawRect(
-        color = com.musicsheet.tv.ui.theme.Accent.copy(alpha = ringAlpha * 2.2f),
+        color = com.musicsheet.tv.ui.theme.Accent.copy(alpha = ringAlpha),
         topLeft = Offset(x - 0.5f, keyTop),
         size = Size(w + 1f, keyH),
         style = Stroke(width = 1f),
@@ -319,6 +319,7 @@ fun DrawScope.drawBlackKeyInset(x: Float, keyTop: Float, w: Float, blackH: Float
 fun DrawScope.drawNoteheadHighlight(
     duration: DurationValue,
     cx: Float, cy: Float, fontSize: Float,
+    alpha: Float = 1f,
 ) {
     val glyph = when (duration) {
         DurationValue.WHOLE -> Glyph.NOTEHEAD_WHOLE
@@ -332,7 +333,7 @@ fun DrawScope.drawNoteheadHighlight(
         align = android.graphics.Paint.Align.CENTER,
         typeface = com.musicsheet.tv.App.bravuraTypeface,
         typefaceId = 0,  // Bravura
-        alpha = 1f,
+        alpha = alpha.coerceIn(0f, 1f),
     )
     // ★ cy = 符头中线 y(= staffBaseY + stepToY(...)),与原始 DrawOp.Glyph 绘制完全同口径:
     //   StaffCanvas.kt 把 op.y 当 baseline 画(Web 用 dominant-baseline=alphabetic,y 也是 baseline),

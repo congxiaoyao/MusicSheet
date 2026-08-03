@@ -111,7 +111,7 @@ fun ScoreSheet(
             // 【P2-4】paperBackground=false 时跳过 —— 练琴页由 PracticeScreen 的全高底层统一画。
             .then(
                 if (paperBackground) Modifier
-                    .shadow(22.dp, RectangleShape, clip = false, ambientColor = Color(0xFF182030), spotColor = Color(0xFF182030))
+                    .shadow(16.dp, RectangleShape, clip = false, ambientColor = Color(0x15182030), spotColor = Color(0x15182030))
                     .background(com.musicsheet.tv.ui.theme.ScoreAreaBg)
                     .drawBehind {
                         // 仅左右两条 1dp 竖边框(不画上下),对齐 Web border-left/right: 1px rgba(220,225,234,.7)
@@ -145,7 +145,7 @@ fun ScoreSheet(
 
         // 播放头目标:用预计算 onsets 查表(不重算 noteStartBeats)
         val phBeat = currentBeat.toDouble()
-        val endPad = 7f
+        val endPad = (layout.systems.firstOrNull()?.trebleLayout?.staffSpace?.toFloat() ?: 11.5f) * 0.95f
         var newTargetPx = targetPlayhead.x.value
         var newHasTarget = false
         var newSysIdx = -1
@@ -245,9 +245,9 @@ fun ScoreSheet(
                 if (newSysIdx >= 0) {
                     val sys = layout.systems[newSysIdx]
                     val beatInSys = phBeat - sys.beatStart
-                    highlightStaff(sys, sys.treblePiece, sys.trebleLayout, beatInSys, scale, offsetX = bracePadPx)
+                    highlightStaff(sys, sys.treblePiece, sys.trebleLayout, beatInSys, scale, offsetX = bracePadPx, alpha = 0.92f)
                     highlightStaff(sys, sys.bassPiece, sys.bassLayout, beatInSys, scale, offsetX = bracePadPx,
-                        staffBaseY = sys.yTop + sys.bassTranslateY)
+                        staffBaseY = sys.yTop + sys.bassTranslateY, alpha = 0.92f)
                 }
             }
         }
@@ -677,6 +677,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.highlightStaff(
     scale: Float,
     offsetX: Float = 0f,
     staffBaseY: Double = sys.yTop,
+    alpha: Float = 1f,
 ) {
     val starts = com.musicsheet.tv.core.model.noteStartBeats(piece)
     val curIdx = com.musicsheet.tv.ui.practice.coords.noteIndexAtBeat(beatInSys, starts, piece.notes)
@@ -696,7 +697,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.highlightStaff(
         val cx = (layout.noteX[i] * scale).toFloat() + offsetX
         val pitch = com.musicsheet.tv.core.theory.resolvePitch(n.midi, piece.clef, piece.key, null)
         val cy = (staffBaseY + com.musicsheet.tv.render.staff.stepToY(pitch.step, layout.bottomLineY, ss)) * scale
-        drawNoteheadHighlight(n.duration, cx, cy.toFloat(), fs)
+        drawNoteheadHighlight(n.duration, cx, cy.toFloat(), fs, alpha)
     }
 }
 
@@ -712,7 +713,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawAbMark(
 ) {
     val r = 9.5f
     val markerGap = 8f
-    val endPad = 7f
+    val endPad = (layout.systems.firstOrNull()?.trebleLayout?.staffSpace?.toFloat() ?: 11.5f) * 0.95f
     fun draw(label: Char, measureIdx: Int, barOffset: Int) {
         val sysIdx = layout.systems.indexOfFirst { measureIdx in it.startMeasure until it.startMeasure + it.measureCount }
         if (sysIdx < 0) return

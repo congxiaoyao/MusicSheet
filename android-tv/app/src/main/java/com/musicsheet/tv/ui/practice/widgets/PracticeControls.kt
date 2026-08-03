@@ -6,6 +6,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -15,12 +18,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,9 +37,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.ui.unit.sp
@@ -155,10 +167,20 @@ fun PracticeControls(
 ) {
     Row(
         modifier = modifier
+            .fillMaxWidth()
+            .shadow(8.dp, RectangleShape, clip = false, ambientColor = Color(0x22101828), spotColor = Color(0x22101828))
             .background(com.musicsheet.tv.ui.theme.BarBg)
-            .padding(horizontal = 22.dp, vertical = 10.dp),
+            .drawBehind {
+                val bw = 1.dp.toPx()
+                drawRect(
+                    color = com.musicsheet.tv.ui.theme.BarBorder.copy(alpha = 0.82f),
+                    topLeft = Offset(0f, size.height - bw),
+                    size = Size(size.width, bw),
+                )
+            }
+            .padding(horizontal = 18.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // 返回(34×34 圆角10 灰,对齐 .pr-back)
         Box(
@@ -170,7 +192,15 @@ fun PracticeControls(
             contentAlignment = Alignment.Center,
         ) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = com.musicsheet.tv.ui.theme.Muted) }
         // 标题(16sp/700 墨色,对齐 .pr-title)
-        Text(title, color = com.musicsheet.tv.ui.theme.Ink, fontSize = 16.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+        Text(
+            title,
+            color = com.musicsheet.tv.ui.theme.Ink,
+            fontSize = 15.sp,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 210.dp),
+        )
         // 徽章(胶囊形 圆角999,对齐 .pr-meta span)
         Box(
             modifier = Modifier
@@ -195,7 +225,7 @@ fun PracticeControls(
                 .padding(horizontal = 7.dp, vertical = 2.dp)
         ) { Text("第 ${currentMeasure + 1}/$totalMeasures 小节", color = com.musicsheet.tv.ui.theme.Ink2, fontSize = 10.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium) }
 
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(8.dp))
 
         // 播放/暂停(40×40 圆形深色 action,对齐 .pr-play)
         PlayPauseButton(
@@ -236,9 +266,6 @@ fun PracticeControls(
                 }
             }
         }
-        // 节拍器(.dot 脉冲 rotate-5° scale1.06,对齐 .pr-metro)
-        MetroButton(on = metroOn, pulse = false, onClick = onMetro)
-
         // 速度调节(−/BPM/+,容器圆角11 白底边框,对齐 .pr-tempo)
         // 【P0-4】读数改为 round(baseBpm × speed) —— 对齐 Web setBpm(base×speed) 回显。
         //   旧实现显示裸 baseBpm 而 −/+ 调的是 speed,导致"音变快了但数字一动不动",用户以为按钮坏了。
@@ -248,17 +275,17 @@ fun PracticeControls(
                 .background(com.musicsheet.tv.ui.theme.Card)
                 .border(1.dp, com.musicsheet.tv.ui.theme.Line, RoundedCornerShape(11.dp))
                 .padding(3.dp)
-                .height(27.dp),
+                .height(26.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            CtrlButton(text = "−", onClick = { onSpeedChange((speed - 0.05f).coerceIn(0.4f, 1.6f)) }, modifier = Modifier.size(27.dp))
+            CtrlButton(text = "−", onClick = { onSpeedChange((speed - 0.05f).coerceIn(0.4f, 1.6f)) }, modifier = Modifier.size(26.dp))
             Text(
                 "${kotlin.math.round(baseBpm * speed).toInt()}",
                 color = com.musicsheet.tv.ui.theme.Ink, fontSize = 14.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
-            CtrlButton(text = "+", onClick = { onSpeedChange((speed + 0.05f).coerceIn(0.4f, 1.6f)) }, modifier = Modifier.size(27.dp))
+            CtrlButton(text = "+", onClick = { onSpeedChange((speed + 0.05f).coerceIn(0.4f, 1.6f)) }, modifier = Modifier.size(26.dp))
         }
         Text("bpm", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 8.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
         // 【P0-4】变速倍率提示(speed≠1 时显示 ×N,让用户知道当前读数是 base 的几倍)
@@ -273,13 +300,16 @@ fun PracticeControls(
 
     // AB 面板浮层(浅色卡片:选区预设 + 间隔调节 + 循环开关 + 网格)
     if (abPanelOpen) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(com.musicsheet.tv.ui.theme.Card)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Text("AB选区:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
             // 分段容器(对齐 .pr-seg:SegBg 底 + 选中白底 accent 字)
@@ -324,7 +354,7 @@ fun PracticeControls(
             // 循环开关 + 清除 + 精确选区
             CtrlButton(text = if (abOn) "循环开" else "循环关", onClick = onToggleAb, highlighted = abOn)
             CtrlButton(text = "清除", onClick = onClearAb)
-            CtrlButton(text = "精确选区", onClick = onToggleAbGridMarking, highlighted = abGridMarking)
+            CtrlButton(text = "精确", onClick = onToggleAbGridMarking, highlighted = abGridMarking)
         }
         // 小节网格(精确选区模式:浅色卡片,光标 accent 高亮)
         if (abGridMarking) {
@@ -332,8 +362,9 @@ fun PracticeControls(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(com.musicsheet.tv.ui.theme.ScorePaperDim)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     if (abMarkingB) "←→移光标 OK标B点:" else "←→移光标 OK标A点:",
@@ -342,6 +373,10 @@ fun PracticeControls(
                     fontWeight = if (abMarkingB) androidx.compose.ui.text.font.FontWeight.SemiBold
                         else androidx.compose.ui.text.font.FontWeight.Normal,
                 )
+                Row(
+                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                 (0 until totalMeasures).forEach { mi ->
                     val isCursor = mi == abGridCursor
                     val isPendingA = abPendingA != null && mi == abPendingA
@@ -370,7 +405,9 @@ fun PracticeControls(
                         )
                     }
                 }
+                }
             }
+        }
         }
     }
 
@@ -401,23 +438,27 @@ fun PracticeControls(
             ), fingering, onSetFingering)
             SegGroup("宽度", listOf(640 to "窄", 848 to "中", 1056 to "宽"), scoreWidthDp, onSetScoreWidth)
             SegGroup("键宽", listOf(24f to "小", 44f to "中", 60f to "大"), whiteW, onSetWhiteW)
-            // 【P0-4】基础 BPM 入口:−/读数/+ 步进 5，对齐 Web 每曲 baseBpm 可调 + 持久化。
-            Text("基础BPM:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(com.musicsheet.tv.ui.theme.SegBg)
-                    .padding(2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                CtrlButton(text = "−", onClick = { onSetBaseBpm(baseBpm - 5) }, modifier = Modifier.size(26.dp))
-                Text("$baseBpm", color = com.musicsheet.tv.ui.theme.Ink, fontSize = 13.sp,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 6.dp))
-                CtrlButton(text = "+", onClick = { onSetBaseBpm(baseBpm + 5) }, modifier = Modifier.size(26.dp))
-            }
+            ToggleChip("节拍器", metroOn, onMetro)
         }
+    }
+}
+
+@Composable
+private fun ToggleChip(label: String, on: Boolean, onToggle: () -> Unit) {
+    Text("$label:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
+    Box(
+        modifier = Modifier
+            .height(26.dp)
+            .defaultMinSize(minWidth = 48.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (on) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.SegBg)
+            .clickable(onClick = onToggle)
+            .tvFocusable(13)
+            .padding(horizontal = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(if (on) "开" else "关", color = if (on) Color.White else com.musicsheet.tv.ui.theme.Muted2, fontSize = 12.sp,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
     }
 }
 
@@ -505,14 +546,29 @@ private fun MetroButton(on: Boolean, pulse: Boolean, onClick: () -> Unit) {
 /** 播放/暂停按钮:40×40 圆形深色 action(对齐 .pr-play),播放时光环 */
 @Composable
 private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.12f else 1f, tween(140), label = "playFocusScale")
     Box(
         modifier = Modifier
             .size(40.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(CircleShape)
             .background(com.musicsheet.tv.ui.theme.ActionDark)
-            .then(if (isPlaying) Modifier.border(4.dp, com.musicsheet.tv.ui.theme.AccentRing, CircleShape) else Modifier)
+            .border(
+                width = if (focused) 3.dp else if (isPlaying) 4.dp else 1.dp,
+                color = when {
+                    focused -> Color.White
+                    isPlaying -> com.musicsheet.tv.ui.theme.AccentRing
+                    else -> com.musicsheet.tv.ui.theme.ActionDark
+                },
+                shape = CircleShape,
+            )
+            .drawBehind {
+                if (focused) drawCircle(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.34f), radius = size.minDimension * 0.68f)
+            }
             .clickable(onClick = onClick)
-            .tvFocusable(10),
+            .onFocusChanged { focused = it.isFocused }
+            .focusable(),
         contentAlignment = Alignment.Center,
     ) {
         if (isPlaying) {

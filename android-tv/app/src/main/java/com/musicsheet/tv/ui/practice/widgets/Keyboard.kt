@@ -89,6 +89,18 @@ fun Keyboard(
             }
 
             Canvas(modifier = Modifier.fillMaxWidth().height(height)) {
+                // Web .kb-keyboard box-shadow: 0 -18px 40px rgba(28,37,54,.075)。Canvas 不能画容器外阴影，
+                // 这里在键床顶端内侧补一层向上的柔和暗部，减少谱面/键盘之间的硬切口。
+                drawRect(
+                    brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0f to Color(0xFF1C2536).copy(alpha = 0.055f),
+                        1f to Color.Transparent,
+                        startY = 0f,
+                        endY = railPx * 4.0f,
+                    ),
+                    topLeft = Offset(0f, 0f),
+                    size = androidx.compose.ui.geometry.Size(this.size.width, railPx * 4.0f),
+                )
                 // 1. blit 静态键盘 bitmap(1 次纹理 blit)
                 drawContext.canvas.nativeCanvas.drawBitmap(staticBmp.asAndroidBitmap(), 0f, 0f, keyboardBlitPaint)
                 // 2. 动态层:active 键重新填充 glow 渐变(覆盖静态基础色)+ glow 装饰。
@@ -109,10 +121,15 @@ fun Keyboard(
                     else androidx.compose.ui.graphics.Brush.verticalGradient(
                         0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL0, 0.44f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL1,
                         1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL2)
-                    drawRect(glowFill, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH))
+                    drawRect(glowFill, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH), alpha = 1f)
+                    if (isRight) {
+                        // TV 远距离下 Web 的浅蓝高亮容易被白键底吞掉；补一层极淡整键蓝罩，保证蓝色方块落到白键时白键明确变蓝。
+                        drawRect(com.musicsheet.tv.ui.theme.HandRight.copy(alpha = 0.10f),
+                            topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH))
+                    }
                     drawRect(if (isRight) com.musicsheet.tv.ui.theme.KeyBorderR else com.musicsheet.tv.ui.theme.KeyBorderL,
                         topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH),
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.4f))
                     drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = isRight)
                     // ★ glow 整键重填会覆盖静态层画好的键面标注 —— 必须重绘一次。
                     //   用 active 专用深色(ACTIVE_KEY_LABEL_COLOR),在 glow 渐变底上比原灰色更清晰。
@@ -180,10 +197,21 @@ fun Keyboard(
                 //   旧实现无论如何都画 alpha=0.34 的线 → 键盘顶多了一条 Web 上不存在的常亮蓝线。
                 if (metroPulse) {
                     val hitY = railPx * 0.5f
-                    drawLine(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.92f),
-                        start = Offset(this.size.width * 0.025f, hitY),
-                        end = Offset(this.size.width * 0.975f, hitY),
+                    val startX = offsetX.coerceAtLeast(0f)
+                    val endX = (offsetX + totalW).coerceAtMost(this.size.width)
+                    // 对齐 Web .pr-hit.pulse:只点亮 6px 键床压边 + 轻微上方 glow,避免变成一条突兀粗蓝线。
+                    drawLine(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.09f),
+                        start = Offset(startX, hitY - railPx * 0.45f),
+                        end = Offset(endX, hitY - railPx * 0.45f),
+                        strokeWidth = railPx * 1.15f)
+                    drawLine(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.34f),
+                        start = Offset(startX, hitY),
+                        end = Offset(endX, hitY),
                         strokeWidth = railPx)
+                    drawLine(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.18f),
+                        start = Offset(startX, hitY),
+                        end = Offset(endX, hitY),
+                        strokeWidth = 1.5f)
                 }
             }
         }
@@ -223,6 +251,17 @@ private fun recordStaticKeyboardToCanvas(
 ) {
     val keyTop = railPx
     val keyH = height - railPx
+
+    // Web .kb-keys:键区底色是横向轻微暗边渐变,不是纯 #eef1f5。先铺底再画键,让左右裁切边更自然。
+    val keysBgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        shader = android.graphics.LinearGradient(
+            0f, 0f, width, 0f,
+            intArrayOf(0xFFE5E9F0.toInt(), 0xFFF0F2F6.toInt(), 0xFFF0F2F6.toInt(), 0xFFE5E9F0.toInt()),
+            floatArrayOf(0f, 0.12f, 0.88f, 1f),
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+    }
+    canvas.drawRect(0f, keyTop, width, height, keysBgPaint)
 
     // ★ 渐变 Paint 必须各自独立 + 只设一次 shader——复用同一 paint 反复设 LinearGradient 时,
     //   Android Canvas 从第 2 次起 shader 不生效(实测:黑键除第一个外都变浅灰)。
@@ -264,6 +303,21 @@ private fun recordStaticKeyboardToCanvas(
     // ── 黑键(基础态 + 标注)──复用 drawBlackKeysBaseToCanvas
     drawBlackKeysBaseToCanvas(canvas, range, whiteW, offsetX, railPx, height,
         blackKeyPaint, blackBotInsetPaint, labels, key)
+
+    // Web .kb-keyboard::after:键床压边下方 7px 微亮/暗渐隐,用普通 alpha 近似 mix-blend-mode:difference。
+    val topOverlay = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        shader = android.graphics.LinearGradient(
+            0f, keyTop, 0f, keyTop + 7f,
+            intArrayOf(
+                android.graphics.Color.argb(30, 255, 255, 255),
+                android.graphics.Color.argb(12, 255, 255, 255),
+                android.graphics.Color.argb(0, 255, 255, 255),
+            ),
+            floatArrayOf(0f, 0.52f, 1f),
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+    }
+    canvas.drawRect(0f, keyTop, width, keyTop + 7f, topOverlay)
 }
 
 /**

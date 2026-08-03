@@ -498,7 +498,8 @@ private fun computeAndRenderBeams(
         // 边界 clamp
         val overhang = BEAM_OVERHANG * ss
         val beamMinY = layout.staffTop - overhang
-        val beamMaxY = layout.staffBottom + overhang
+        // 低音谱朝下连梁需要比五线下缘更多的可见空间；过早 clamp 会贴边，栅格化 system bitmap 时看起来像被裁。
+        val beamMaxY = layout.staffBottom + overhang + ss * 1.4
         if (stemDir == StemDir.UP) {
             val outerY = minOf(beamY1, beamY2)
             if (outerY < beamMinY) { val shift = beamMinY - outerY; beamY1 += shift; beamY2 += shift }

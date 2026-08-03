@@ -35,8 +35,8 @@ val PlayheadWhiteRing = Color(0xB3FFFFFF) // box-shadow 0 0 0 1px rgba(255,255,2
 
 // ── 琴键 glow 渐变色阶(对齐 keyboard.css:135-156 .kb-key.glow-R/.glow-L)──
 // 白键 glow
-val KeyWhiteGlowRTop = Color(0xFFF8FAFF)
-val KeyWhiteGlowRBot = Color(0xFFE6EDF8)
+val KeyWhiteGlowRTop = Color(0xFFEAF2FF)
+val KeyWhiteGlowRBot = Color(0xFFCFE0F8)
 val KeyWhiteGlowL0 = Color(0xFFFFFAFB)
 val KeyWhiteGlowL1 = Color(0xFFF7EFED)  // @44%
 val KeyWhiteGlowL2 = Color(0xFFEAD9D4)

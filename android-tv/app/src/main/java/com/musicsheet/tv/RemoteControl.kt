@@ -118,6 +118,7 @@ class RemoteControlReceiver : BroadcastReceiver() {
             // --es action settings(开关设置浮层,用于截图校验设置面板)
             "settings" -> vm.toggleSettings()
             "abpanel" -> vm.toggleAbPanel()
+            "abgrid" -> vm.toggleAbGridMarking()
         }
     }
 }

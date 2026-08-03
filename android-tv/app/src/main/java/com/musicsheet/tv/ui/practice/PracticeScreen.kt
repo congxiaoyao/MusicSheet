@@ -52,7 +52,7 @@ import com.musicsheet.tv.ui.practice.widgets.computeSheetLayout
  *  口径说明:Web 视口宽 1920 CSS px 与 TV 屏幕宽 1920 物理 px 一一对应,故 Web 的 px 数值
  *  必须当物理像素用,而非 dp —— 本机 density=2.0,若当 dp 会翻倍(280px),键盘吃掉方块区空间。
  *  谱面滚动区底部留白由它派生(keyboardHeight + 20px)。 */
-private const val KEYBOARD_HEIGHT_PX = 140f
+private const val KEYBOARD_HEIGHT_PX = 231f
 
 @Composable
 fun PracticeScreen(
@@ -288,8 +288,8 @@ fun PracticeScreen(
                                 .align(Alignment.TopCenter)
                                 .width(lineWidthDp)
                                 .fillMaxHeight()
-                                .shadow(22.dp, androidx.compose.ui.graphics.RectangleShape, clip = false,
-                                    ambientColor = Color(0xFF182030), spotColor = Color(0xFF182030))
+                                .shadow(16.dp, androidx.compose.ui.graphics.RectangleShape, clip = false,
+                                    ambientColor = Color(0x15182030), spotColor = Color(0x15182030))
                                 .background(com.musicsheet.tv.ui.theme.ScoreAreaBg)
                                 .drawBehind {
                                     // 仅左右两条 1dp 竖边框(不画上下),对齐 Web border-left/right
@@ -306,7 +306,7 @@ fun PracticeScreen(
                                 .align(Alignment.TopCenter)
                                 .fillMaxSize()
                                 .verticalScroll(scrollState)
-                                .padding(top = topPadDp, bottom = keyboardHeightDp + 20.dp),
+                                .padding(top = topPadDp, bottom = with(density) { (stageHeightPx - keyboardHeightPx + 24f).toDp() }),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             ScoreSheet(
@@ -363,19 +363,23 @@ fun PracticeScreen(
                             HandFilter.RIGHT -> 'R'
                             HandFilter.LEFT -> 'L'
                         }
-                        val activeKeys = remember(currentBeat, staffs, handFilterChar, state.fingering, score, state.refreshTick) {
-                            com.musicsheet.tv.ui.practice.coords.computeActiveMidis(
-                                currentBeat.toDouble(), staffs, handFilterChar
-                            ).mapNotNull { an ->
-                                // 应用指法映射:cfixed 时把原始 midi 映射到 C 调白键位置
-                                val sel = staffs.find { it.hand == an.hand }
-                                val noteIdx = sel?.let { com.musicsheet.tv.ui.practice.coords.noteIndexAtBeat(currentBeat.toDouble(), it.starts, it.notes) } ?: -1
-                                val note = sel?.notes?.getOrNull(noteIdx)
-                                val mapped = if (note != null) {
-                                    com.musicsheet.tv.ui.practice.coords.highlightMidi(note, score.meta.key, state.fingering)
-                                } else an.midi
-                                if (mapped != null) com.musicsheet.tv.ui.practice.widgets.ActiveKey(mapped, an.hand) else null
+                        val activeKeys = remember(currentBeat, fallNotes, handFilterChar, state.fingering, score, state.refreshTick) {
+                            val beat = currentBeat.toDouble()
+                            // 视觉同步容差：瀑布方块有高度/圆角/阴影，截图上“已经落到白键附近”会比音频精确 beat 更早。
+                            // Web/瀑布视觉里方块底部接近键床时用户会认为已经命中；这里给约 42px(0.25拍×170px/拍)
+                            // 的视觉提前量，只影响键盘点亮，不影响播放/节拍/音频。
+                            val visualLeadBeats = 0.25
+                            val keys = fallNotes.mapNotNull { fn ->
+                                if (handFilterChar != 'B' && fn.hand != handFilterChar) return@mapNotNull null
+                                val dist = fn.beat - beat
+                                if (!(dist <= visualLeadBeats && dist > -fn.duration + com.musicsheet.tv.core.model.BEAT_EPS)) {
+                                    return@mapNotNull null
+                                }
+                                val mapped = com.musicsheet.tv.ui.practice.coords.highlightMidi(fn.note, score.meta.key, state.fingering)
+                                    ?: fn.midi
+                                com.musicsheet.tv.ui.practice.widgets.ActiveKey(mapped, fn.hand)
                             }.toSet()
+                            keys
                         }
 
                         // 瀑布 Overlay:浮层式,上边界=当前行底,下边界=键盘顶(对齐 Web .pa-fall)

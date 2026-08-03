@@ -77,8 +77,10 @@ class Player(private val synth: SynthEngine) {
     /** 从指定 beat 开始播放 */
     fun playFrom(beat: Double) {
         if (schedule.isEmpty()) return
+        val requestedBeat = if (beat >= totalBeats - com.musicsheet.tv.core.model.BEAT_EPS) 0.0 else beat
+        synth.stop()
         synth.start()
-        startBeat = max(0.0, min(beat, totalBeats))
+        startBeat = max(0.0, min(requestedBeat, totalBeats))
         val secPerBeat = 60.0 / bpm
         // 60ms look-ahead 缓冲
         val startSynthTime = synth.currentTimeSec() + 0.06
