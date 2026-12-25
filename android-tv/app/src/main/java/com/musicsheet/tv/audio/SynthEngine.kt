@@ -13,12 +13,16 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 
-// 合成音频引擎 —— 移植自 Web player.ts scheduleNote
-// 三角波(基波)+ 正弦波(二次谐波,增益 0.18),ADSR 包络。
+// 合成音频引擎 —— 移植自 Web player.ts 的算法钢琴音色(纯合成,不使用采样)。
 // 用 AudioTrack 实时生成 PCM(短时缓冲混音)。
 //
-// 设计:每次 renderIntervalMs 渲染一段 PCM(覆盖 N ms),把这段内所有"正在响"的音
-// 按时间叠加进去。noteOn 把音加入待播队列(按音频时间点触发)。
+// 音色模型(与 Web 端共用参数):
+// - 加法合成 6 个非谐分音(f_n = n·f0·sqrt(1+B·n²)),高音偏亮、高次分音按音区滚降;
+// - 两根轻微失谐的弦(±2.5 cents)叠加,产生自然拍频;
+// - 钢琴式双段衰减包络(快衰减 + 慢持续衰减,高音衰减更快、琴键松开后短促释放);
+// - 起音处叠加极短的带通噪声脉冲模拟琴槌;
+// - 输出 tanh 软限幅,避免和弦叠加时硬削波失真。
+// 设计:renderBlock 每 256 样本渲染一块,把块内所有活跃音的合成样本叠加。
 
 data class PendingNote(
     val midi: Int,
@@ -32,6 +36,35 @@ class SynthEngine {
         private const val SAMPLE_RATE = 44100
         // 每次渲染的块大小(样本数)。~5.8ms 一块,够低延迟。
         private const val BLOCK_SAMPLES = 256
+
+        private const val PARTIAL_COUNT = 6
+        private val PARTIAL_BASE = doubleArrayOf(1.0, 0.48, 0.26, 0.15, 0.09, 0.055)
+        // 低次分音主要走慢衰减,高次分音更多走快衰减(模拟钢琴高次分音先消失)
+        private val PARTIAL_SLOW_WEIGHT = doubleArrayOf(0.88, 0.76, 0.60, 0.45, 0.32, 0.22)
+        private const val VOICE_GAIN = 0.42
+        private const val STRING_DETUNE_CENTS = 2.5
+        private const val STRING_WEIGHT_A = 0.52
+        private const val STRING_WEIGHT_B = 0.48
+        private const val HAMMER_NOISE_AMP = 0.032
+        private const val REVERB_WET = 0.035
+
+        private const val SIN_TABLE_SIZE = 4096
+        private const val SIN_TABLE_MASK = SIN_TABLE_SIZE - 1
+        private val SIN_TABLE = DoubleArray(SIN_TABLE_SIZE) {
+            sin(2.0 * PI * it / SIN_TABLE_SIZE)
+        }
+        private const val NOISE_TABLE_SIZE = 2048
+        private const val NOISE_TABLE_MASK = NOISE_TABLE_SIZE - 1
+        private val NOISE_TABLE = DoubleArray(NOISE_TABLE_SIZE).also { arr ->
+            var seed = 0x12345
+            var lp = 0.0
+            for (i in arr.indices) {
+                seed = seed * 1103515245 + 12345
+                val white = ((seed ushr 8) and 0xFFFF) / 32768.0 - 1.0
+                lp += 0.45 * (white - lp)  // 略微低通,更像琴槌闷响而非白噪嘶声
+                arr[i] = lp
+            }
+        }
     }
 
     private val lifecycleLock = Any()
@@ -45,11 +78,130 @@ class SynthEngine {
     private val pending = mutableListOf<PendingNote>()
     // 正在响的音(已开始,未结束):midi, startSample, durSamples, 当前样本位置
     private val active = mutableListOf<ActiveTone>()
+    // 轻量房间混响(Freeverb 风格 4 comb + 4 allpass,算法生成,不用采样)
+    private val reverb = Reverb()
 
-    private data class ActiveTone(
-        val midi: Int, val freq: Double, val startSample: Long,
-        val totalSamples: Int, val durSamples: Int,
-    )
+    private class Reverb {
+        private val combBufs = Array(4) { DoubleArray(intArrayOf(1116, 1188, 1277, 1356)[it]) }
+        private val combIdx = IntArray(4)
+        private val combStore = DoubleArray(4)
+        private val apBufs = Array(4) { DoubleArray(intArrayOf(556, 441, 341, 225)[it]) }
+        private val apIdx = IntArray(4)
+
+        fun reset() {
+            for (b in combBufs) b.fill(0.0)
+            for (b in apBufs) b.fill(0.0)
+            combIdx.fill(0)
+            combStore.fill(0.0)
+            apIdx.fill(0)
+        }
+
+        fun process(input: Double): Double {
+            var acc = 0.0
+            for (i in 0 until 4) {
+                val buf = combBufs[i]
+                val idx = combIdx[i]
+                val delayed = buf[idx]
+                combStore[i] = delayed * 0.75 + combStore[i] * 0.25
+                buf[idx] = input + combStore[i] * 0.76
+                combIdx[i] = if (idx + 1 == buf.size) 0 else idx + 1
+                acc += delayed
+            }
+            var wet = acc * 0.25
+            for (i in 0 until 4) {
+                val buf = apBufs[i]
+                val idx = apIdx[i]
+                val delayed = buf[idx]
+                val out = -wet + delayed
+                buf[idx] = wet + delayed * 0.5
+                apIdx[i] = if (idx + 1 == buf.size) 0 else idx + 1
+                wet = out
+            }
+            return wet
+        }
+    }
+
+    private class ActiveTone(
+        val startSample: Long,
+        val durSamples: Int,
+        val totalSamples: Int,
+        val attackSamples: Int,
+        val releaseDecay: Double,
+        val slowDecay: Double,
+        val fastDecay: Double,
+        val phaseIncA: DoubleArray,
+        val phaseIncB: DoubleArray,
+        val amp: DoubleArray,
+        val noiseOffset: Int,
+        var noiseEnv: Double,
+        val noiseDecay: Double,
+    ) {
+        var slowEnv: Double = 1.0
+        var fastEnv: Double = 1.0
+        var releaseGain: Double = 1.0
+    }
+
+    /** 按音符构造合成参数(每音只在开始时算一次,不在逐样本循环里做 pow/exp)。 */
+    private fun buildActiveTone(midi: Int, startSample: Long, durSamples: Int): ActiveTone {
+        val f0 = 440.0 * 2.0.pow((midi - 69) / 12.0)
+        val pitchNorm = ((midi - 24) / 72.0).coerceIn(0.0, 1.0)
+        // 琴弦非谐性系数(低音小、高音大)
+        val inharmB = 0.00016 * 2.0.pow((midi - 60) / 18.0)
+        // 音区越高,高次分音占比越低
+        val brightness = 0.90 - 0.35 * pitchNorm
+        val detune = 2.0.pow(STRING_DETUNE_CENTS / 1200.0)
+
+        val rawAmp = DoubleArray(PARTIAL_COUNT)
+        var ampSum = 0.0
+        for (i in 0 until PARTIAL_COUNT) {
+            val n = i + 1
+            val partialFreq = f0 * n * kotlin.math.sqrt(1.0 + inharmB * n * n)
+            if (partialFreq > 16000.0) continue
+            var a = PARTIAL_BASE[i] * brightness.pow(n - 1)
+            // 高频滚降(避免高音区金属感/刺耳)
+            val hf = partialFreq / 6000.0
+            a /= (1.0 + hf * hf)
+            rawAmp[i] = a
+            ampSum += a
+        }
+        if (ampSum <= 0.0) rawAmp[0] = 1.0
+        val norm = if (ampSum > 0.0) ampSum else 1.0
+        val amp = DoubleArray(PARTIAL_COUNT) { rawAmp[it] / norm * VOICE_GAIN }
+        val incA = DoubleArray(PARTIAL_COUNT)
+        val incB = DoubleArray(PARTIAL_COUNT)
+        for (i in 0 until PARTIAL_COUNT) {
+            val n = i + 1
+            val partialFreq = f0 * n * kotlin.math.sqrt(1.0 + inharmB * n * n)
+            incA[i] = partialFreq * detune * SIN_TABLE_SIZE / SAMPLE_RATE
+            incB[i] = partialFreq / detune * SIN_TABLE_SIZE / SAMPLE_RATE
+        }
+
+        // 慢衰减时间常数:低音更长、高音更短(类似钢琴余振)
+        val tauSlow = (2.6 * 2.0.pow(-(midi - 36) / 24.0)).coerceIn(0.45, 3.2)
+        val tauFast = 0.11
+        val slowDecay = exp(-1.0 / (tauSlow * SAMPLE_RATE))
+        val fastDecay = exp(-1.0 / (tauFast * SAMPLE_RATE))
+        val releaseSec = (0.12 - 0.06 * pitchNorm).coerceIn(0.06, 0.12)
+        val releaseSamples = (releaseSec * SAMPLE_RATE).toInt().coerceAtLeast(64)
+        val releaseDecay = exp(-6.5 / releaseSamples)
+        val attackSamples = (0.004 * SAMPLE_RATE).toInt().coerceAtLeast(16)
+        val noiseOffset = (midi * 101 + (startSample and 0x7FFFFFFF).toInt()) and NOISE_TABLE_MASK
+        return ActiveTone(
+            startSample = startSample,
+            durSamples = durSamples,
+            totalSamples = durSamples + releaseSamples,
+            attackSamples = attackSamples,
+            releaseDecay = releaseDecay,
+            slowDecay = slowDecay,
+            fastDecay = fastDecay,
+            phaseIncA = incA,
+            phaseIncB = incB,
+            amp = amp,
+            noiseOffset = noiseOffset,
+            noiseEnv = HAMMER_NOISE_AMP,
+            noiseDecay = exp(-1.0 / (0.003 * SAMPLE_RATE)),
+        )
+    }
 
     @Volatile private var playbackStartTimeNs: Long = 0L  // 渲染时钟起点(系统墙钟)
     /** AudioTrack 播放时间戳缓存(用于把可视化时钟对齐到"人耳实际听到"的音频位置)。 */
@@ -80,6 +232,7 @@ class SynthEngine {
             tsFramePosition = -1L
             tsNanoTime = 0L
             synchronized(pending) { pending.clear(); active.clear() }
+            reverb.reset()
             val newTrack = createTrack()
             track = newTrack
             val gen = ++sessionGen
@@ -299,13 +452,9 @@ class SynthEngine {
             while (iter.hasNext()) {
                 val p = iter.next()
                 if (p.startTimeSec <= nowSec + 0.01) {  // 到时间(容差 10ms)
-                    val freq = 440.0 * 2.0.pow((p.midi - 69) / 12.0)
-                    val release = min(0.25, p.durSec * 0.5)
-                    val totalSec = p.durSec + release + 0.02
-                    val totalSamples = (totalSec * SAMPLE_RATE).toInt()
-                    val durSamples = (p.durSec * SAMPLE_RATE).toInt()
+                    val durSamples = (p.durSec * SAMPLE_RATE).toInt().coerceAtLeast(1)
                     val noteStartSample = (p.startTimeSec * SAMPLE_RATE).toLong()
-                    active.add(ActiveTone(p.midi, freq, noteStartSample, totalSamples, durSamples))
+                    active.add(buildActiveTone(p.midi, noteStartSample, durSamples))
                     iter.remove()
                 }
             }
@@ -324,52 +473,42 @@ class SynthEngine {
                     sum += synthSample(t, rel.toInt())
                 }
             }
-            // 限幅 + 转 16bit
-            val v = (sum * 0.6 * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            // 轻量房间混响 + 软限幅(tanh):和弦叠加不削波,同时给干声一点空间感
+            val wet = reverb.process(sum)
+            val y = kotlin.math.tanh(sum + wet * REVERB_WET) * 0.95
+            val v = (y * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             buf[i] = v.toShort()
         }
     }
 
-    /** 单音单样本合成:三角基波 + 正弦二次谐波,ADSR 包络 */
+    /** 单音单样本合成(加法分音 + 双弦失谐 + 双段衰减 + 琴槌噪声;全部查表,无 sin/exp 运算)。 */
     private fun synthSample(t: ActiveTone, relSample: Int): Double {
-        val sr = SAMPLE_RATE.toDouble()
-        val attack = 0.006 * sr
-        val decay = 0.12 * sr
-        val sustainLevel = 0.35
-        val release = min(0.25, (t.durSamples / sr) * 0.5) * sr
-        val relPos = relSample.toDouble()
-        // 包络
-        val env = when {
-            relPos < attack -> {
-                // 指数上升 0.0001→1
-                val p = relPos / attack
-                0.0001 + (1.0 - 0.0001) * (1 - exp(-6 * p))
-            }
-            relPos < attack + decay -> {
-                val p = (relPos - attack) / decay
-                1.0 - (1.0 - sustainLevel) * p  // 线性 decay 1→sustain
-            }
-            relPos < t.durSamples -> sustainLevel
-            else -> {
-                // release
-                val p = (relPos - t.durSamples) / release
-                if (p < 1.0) sustainLevel * exp(-6 * p) else 0.0
-            }
-        }
-        // 三角波(基波)
-        val phase1 = (relSample % sr) * 2 * PI * t.freq / sr
-        val tri = triangle(phase1)
-        // 正弦二次谐波
-        val phase2 = (relSample % sr) * 2 * PI * (t.freq * 2) / sr
-        val sine2 = sin(phase2) * 0.18
-        return env * (tri + sine2) * 0.9
-    }
+        val attackGain = if (relSample < t.attackSamples) {
+            relSample.toDouble() / t.attackSamples
+        } else 1.0
 
-    /** 三角波:2/π * (sin + ...)简化为 |锯齿反转| 的三角近似 */
-    private fun triangle(phase: Double): Double {
-        // 标准三角波:2 * |2*(phase/2π - floor(phase/2π + 0.5))| - 1
-        val x = phase / (2 * PI)
-        val t = 2.0 * kotlin.math.abs(2.0 * (x - kotlin.math.floor(x + 0.5))) - 1.0
-        return t
+        t.slowEnv *= t.slowDecay
+        t.fastEnv *= t.fastDecay
+        if (relSample >= t.durSamples) t.releaseGain *= t.releaseDecay
+
+        val slowEnv = t.slowEnv
+        val fastEnv = t.fastEnv
+        val relL = relSample.toLong()
+        var sum = 0.0
+        for (n in 0 until PARTIAL_COUNT) {
+            val a = t.amp[n]
+            if (a < 1e-7) continue
+            val w = PARTIAL_SLOW_WEIGHT[n]
+            val env = w * slowEnv + (1.0 - w) * fastEnv
+            val idxA = ((relL * t.phaseIncA[n]).toLong() and SIN_TABLE_MASK.toLong()).toInt()
+            val idxB = ((relL * t.phaseIncB[n]).toLong() and SIN_TABLE_MASK.toLong()).toInt()
+            sum += a * env * (SIN_TABLE[idxA] * STRING_WEIGHT_A + SIN_TABLE[idxB] * STRING_WEIGHT_B)
+        }
+        if (t.noiseEnv > 1e-5) {
+            val nIdx = (t.noiseOffset + relSample) and NOISE_TABLE_MASK
+            sum += NOISE_TABLE[nIdx] * t.noiseEnv
+            t.noiseEnv *= t.noiseDecay
+        }
+        return sum * attackGain * t.releaseGain
     }
 }

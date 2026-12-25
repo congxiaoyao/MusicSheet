@@ -12,6 +12,16 @@ import { snapBeat, BEAT_EPS, totalBeats, noteStartBeats } from '../core/model';
 
 export type PlayState = 'stopped' | 'playing' | 'paused';
 
+// 算法钢琴音色参数(与 TV SynthEngine 保持一致)
+const PARTIAL_COUNT = 6;
+const PARTIAL_BASE = [1.0, 0.48, 0.26, 0.15, 0.09, 0.055];
+const VOICE_GAIN = 0.42;
+const WEB_ENV_PEAK = VOICE_GAIN * 0.5;   // 双弦(两个 osc)各占一半 → 合起来等幅 VOICE_GAIN
+const STRING_DETUNE_CENTS = 2.5;
+const HAMMER_NOISE_AMP = 0.018;
+const REVERB_WET_LEVEL = 0.12;
+const REVERB_DECAY_SEC = 0.28;
+
 export interface PlayerCallbacks {
   onNote?: (index: number) => void;          // 进入新音区间时触发（符头高亮用）
   onTick?: (beat: number) => void;           // 播放中每帧推进（进度条/竖线用）
@@ -33,6 +43,10 @@ export class Player {
   private ctx: AudioContext | null = null;
   private master!: GainNode;
   private cb: PlayerCallbacks;
+  /** 按 midi 缓存的钢琴加法波形(同音复用,避免每个音重复建 PeriodicWave)。 */
+  private waveCache = new Map<number, PeriodicWave>();
+  private noiseBuffer: AudioBuffer | null = null;
+  private reverbWet: GainNode | null = null;
 
   private bpm = 100;
   private piece: Piece | null = null;
@@ -44,8 +58,12 @@ export class Player {
   private startCtxTime = 0;
   /** startCtxTime 对应的 score-beat（seek 后非 0） */
   private startBeat = 0;
-  /** 已调度的活跃 oscillator 列表（用于 pause/stop 时清理） */
-  private activeOscs: { osc: OscillatorNode; gain: GainNode; endAt: number }[] = [];
+  /** 懒调度:当前播放会话中已扫描到的 schedule 下标(只提前 ~0.5s 创建节点) */
+  private schedCursor = 0;
+  /** beat=0 对应的 ctx 时间(懒调度用) */
+  private originCtxTime = 0;
+  /** 已调度的活跃 source 列表（osc/噪声，用于 pause/stop 时清理） */
+  private activeOscs: { osc: AudioScheduledSourceNode; gain: GainNode; endAt: number }[] = [];
   private rafId = 0;
   /** tickLoop 代次:playFrom/seek 重启循环时自增,旧 step 发现代次过期即停。
    *  修复:onTick 内 seek 回跳(AB 循环)时旧 step 用旧 originCtxTime 算 beat,会无限 ≥B 跳不回 A。 */
@@ -61,7 +79,46 @@ export class Player {
       this.ctx = new AudioContext();
       this.master = this.ctx.createGain();
       this.master.gain.value = 0.9;
-      this.master.connect(this.ctx.destination);
+      // 主链加软压缩:和弦叠加不再顶到 0dB 造成硬削波(对齐 TV tanh 软限幅)
+      const comp = this.ctx.createDynamicsCompressor();
+      comp.threshold.value = -10;
+      comp.knee.value = 10;
+      comp.ratio.value = 12;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.25;
+      this.master.connect(comp);
+      comp.connect(this.ctx.destination);
+
+      // 轻量房间混响:算法噪声衰减 IR(不用采样),湿声 ~12%,给干声一点空间感
+      const conv = this.ctx.createConvolver();
+      conv.normalize = false;
+      const sr = this.ctx.sampleRate;
+      const len = Math.max(1, Math.floor(sr * 1.1));
+      const ir = this.ctx.createBuffer(1, len, sr);
+      const data = ir.getChannelData(0);
+      let seed = 0x9e3779b9;
+      let lp = 0;
+      let energy = 0;
+      for (let i = 0; i < len; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
+        const white = (((seed >>> 9) & 0xffff) / 32768) - 1;
+        lp += 0.35 * (white - lp);
+        const t = i / sr;
+        const env = t < 0.008 ? 0 : Math.exp(-(t - 0.008) / REVERB_DECAY_SEC);
+        data[i] = lp * env;
+        energy += data[i] * data[i];
+      }
+      if (energy > 0) {
+        const norm = 1 / Math.sqrt(energy);
+        for (let i = 0; i < len; i++) data[i] *= norm;
+      }
+      conv.buffer = ir;
+      const wet = this.ctx.createGain();
+      wet.gain.value = REVERB_WET_LEVEL;
+      comp.connect(conv);
+      conv.connect(wet);
+      wet.connect(this.ctx.destination);
+      this.reverbWet = wet;
     }
     return this.ctx;
   }
@@ -170,27 +227,40 @@ export class Player {
     this.startCtxTime = ctx.currentTime + 0.06;   // 60ms 前瞻缓冲
     this.startBeat = Math.max(0, Math.min(beat, this.totalBeats));
     const secPerBeat = 60 / this.bpm;
-    const originCtxTime = this.startCtxTime - this.startBeat * secPerBeat; // beat=0 对应的 ctx 时间
+    this.originCtxTime = this.startCtxTime - this.startBeat * secPerBeat; // beat=0 对应的 ctx 时间
+    this.schedCursor = 0;
 
-    // 调度所有「在 beat 之后才结束」的音(两组并行,按 staff 取对应组的音)
-    for (const e of this.schedule) {
-      if (e.endBeat <= this.startBeat) continue;       // 已完全过去
-      const n = this.piece[e.staff][e.index];
-      if (n.midi === null || e.voiceBeats <= 0) continue; // 休止或 tie 静默段不发声
-
-      // 该音实际起止（相对 origin）：被 seek 切开的音从 startBeat 处补发剩余部分
-      const segStartBeat = Math.max(e.startBeat, this.startBeat);
-      const segEndBeat = e.endBeat;
-      const startCtx = originCtxTime + segStartBeat * secPerBeat;
-      const durBeats = segEndBeat - segStartBeat;
-      const durSec = durBeats * secPerBeat;
-      if (durSec <= 0.01) continue;
-      this.scheduleNote(ctx, this.master, n.midi, startCtx, durSec);
-    }
+    // 懒调度:只提前 ~0.5s 创建音频节点(替代把整首几百个音全部预建,
+    // 避免几千个节点常驻音频图导致 headless/低配设备偶发 underrun 咔哒,同时降低点击延迟)
+    this.scheduleAhead(this.startBeat);
 
     this.setState('playing');
     this.lastNoteIdx = -1;
-    this.tickLoop(originCtxTime, secPerBeat);
+    this.tickLoop(this.originCtxTime, secPerBeat);
+  }
+
+  /** 把 [当前 beat, 当前 beat + 0.5s] 窗口内的音调度进 WebAudio 图。 */
+  private scheduleAhead(currentBeat: number): void {
+    if (!this.piece || !this.ctx) return;
+    const ctx = this.ctx;
+    const secPerBeat = 60 / this.bpm;
+    const lookaheadBeats = (0.5 * this.bpm) / 60;
+    const windowEnd = currentBeat + lookaheadBeats;
+    while (this.schedCursor < this.schedule.length) {
+      const e = this.schedule[this.schedCursor];
+      if (e.endBeat <= this.startBeat) { this.schedCursor++; continue; } // 起始 seek 前的音
+      if (e.startBeat > windowEnd) break;
+      this.schedCursor++;
+      const n = this.piece[e.staff][e.index];
+      if (n.midi === null || e.voiceBeats <= 0) continue; // 休止或 tie 静默段不发声
+      // 该音实际起止（相对 origin）：被 seek 切开的音从 startBeat 处补发剩余部分
+      const segStartBeat = Math.max(e.startBeat, this.startBeat);
+      const segEndBeat = e.endBeat;
+      const startCtx = this.originCtxTime + segStartBeat * secPerBeat;
+      const durSec = (segEndBeat - segStartBeat) * secPerBeat;
+      if (durSec <= 0.01) continue;
+      this.scheduleNote(ctx, this.master, n.midi, startCtx, durSec);
+    }
   }
 
   /** rAF 循环：对照 ctx.currentTime 算当前 beat，推进 UI 回调 */
@@ -208,6 +278,9 @@ export class Player {
       // 回退到上一个音(seek 后播放头"往回退一下")。前瞻是音频调度用的,UI 应停在 seek 位置
       // 直到音频真正开始(elapsed ≥ startBeat*secPerBeat)。
       const beat = Math.max(this.startBeat, elapsed / secPerBeat);
+
+      // 懒调度补充窗口内的后续音符
+      this.scheduleAhead(beat);
 
       // 高亮推进：检测进入新音区间
       const idx = this.noteIndexAtBeat(beat);
@@ -368,6 +441,9 @@ export class Player {
       this.ctx = null;
       this.master = undefined as unknown as GainNode;
     }
+    this.waveCache.clear();
+    this.noiseBuffer = null;
+    this.reverbWet = null;
     this.piece = null;
     this.schedule = [];
     this.totalBeats = 0;
@@ -382,50 +458,152 @@ export class Player {
     this.scheduleNote(ctx, this.master, midi, t, 0.4);
   }
 
-  // ── 合成音色（保留原有包络，仅改名） ──────────────────
+  // ── 合成音色(算法钢琴:加法分音 + 双弦失谐 + 双段衰减 + 琴槌噪声) ──────────
+
+  /** 按 midi 生成/复用加法合成波形:6 个非谐分音、音区滚降与高频衰减,对齐 TV buildActiveTone。 */
+  private getPianoWave(ctx: AudioContext, midi: number): PeriodicWave {
+    const cached = this.waveCache.get(midi);
+    if (cached) return cached;
+    const f0 = 440 * Math.pow(2, (midi - 69) / 12);
+    const pitchNorm = Math.min(1, Math.max(0, (midi - 24) / 72));
+    const inharmB = 0.00016 * Math.pow(2, (midi - 60) / 18);
+    const brightness = 0.90 - 0.35 * pitchNorm;
+    const real = new Float32Array(PARTIAL_COUNT + 1);
+    const imag = new Float32Array(PARTIAL_COUNT + 1);
+    let sum = 0;
+    for (let i = 0; i < PARTIAL_COUNT; i++) {
+      const n = i + 1;
+      const partialFreq = f0 * n * Math.sqrt(1 + inharmB * n * n);
+      if (partialFreq > 16000) continue;
+      let a = PARTIAL_BASE[i] * Math.pow(brightness, n - 1);
+      const hf = partialFreq / 6000;
+      a /= (1 + hf * hf);
+      imag[n] = a;
+      sum += a;
+    }
+    if (sum > 0) {
+      for (let i = 1; i <= PARTIAL_COUNT; i++) imag[i] /= sum;
+    } else {
+      imag[1] = 1;
+    }
+    const wave = ctx.createPeriodicWave(real, imag, { disableNormalization: true });
+    this.waveCache.set(midi, wave);
+    return wave;
+  }
+
+  /** 预生成 30ms 低通噪声缓冲(琴槌敲击瞬态,所有音符共用)。 */
+  private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.noiseBuffer && this.noiseBuffer.sampleRate === ctx.sampleRate) return this.noiseBuffer;
+    const len = Math.max(1, Math.floor(ctx.sampleRate * 0.03));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    let seed = 0x12345;
+    let lp = 0;
+    for (let i = 0; i < len; i++) {
+      seed = (Math.imul(seed, 1103515245) + 12345) | 0;
+      const white = (((seed >>> 8) & 0xffff) / 32768) - 1;
+      lp += 0.45 * (white - lp);
+      data[i] = lp;
+    }
+    this.noiseBuffer = buf;
+    return buf;
+  }
 
   private scheduleNote(ctx: AudioContext, master: GainNode, midi: number, start: number, dur: number): void {
     const freq = 440 * Math.pow(2, (midi - 69) / 12);
-    const attack = 0.006;
-    const decay = 0.12;
-    const sustainLevel = 0.35;
-    const release = Math.min(0.25, dur * 0.5);
+    const pitchNorm = Math.min(1, Math.max(0, (midi - 24) / 72));
+    // 与 TV 相同的音区相关余振时间:低音长、高音短
+    const tauSlow = Math.min(3.2, Math.max(0.45, 2.6 * Math.pow(2, -(midi - 36) / 24)));
+    const tauFast = 0.11;
+    const release = Math.min(0.12, Math.max(0.06, 0.12 - 0.06 * pitchNorm));
+    const d = Math.max(0.02, dur);
+    const attack = Math.min(0.004, d * 0.2);
+    const peak = WEB_ENV_PEAK;
+    const end = start + d;
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, start);
-    gain.gain.exponentialRampToValueAtTime(1, start + attack);
-    gain.gain.exponentialRampToValueAtTime(sustainLevel, start + attack + decay);
-    gain.gain.setValueAtTime(sustainLevel, start + dur);
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + dur + release);
-    gain.connect(master);
+    const g = gain.gain;
+    g.setValueAtTime(0.0001, start);
+    g.exponentialRampToValueAtTime(peak, start + attack);
+    // 钢琴式双段衰减:前段快衰减 + 缓慢余振(替代原来图形化的恒定 sustain)
+    const bodyAt = (t: number): number =>
+      0.78 * Math.exp(-t / tauSlow) + 0.22 * Math.exp(-t / tauFast);
+    const fractions = d > 0.30
+      ? [0.05, 0.14, 0.30, 0.55, 0.80, 1.0]
+      : d > 0.12 ? [0.25, 0.55, 0.85, 1.0] : [0.5, 1.0];
+    let prevTime = start + attack;
+    let prevVal = peak;
+    for (const frac of fractions) {
+      let tt = start + Math.max(attack + 0.003, d * frac);
+      if (tt > end) tt = end;
+      if (tt <= prevTime + 0.001) continue;
+      const val = Math.max(0.0005, peak * bodyAt(tt - start));
+      g.exponentialRampToValueAtTime(Math.min(prevVal, val), tt);
+      prevVal = val;
+      prevTime = tt;
+    }
+    if (prevTime < end - 0.001) {
+      const val = Math.max(0.0005, peak * bodyAt(d));
+      g.exponentialRampToValueAtTime(Math.min(prevVal, val), end);
+    }
+    g.exponentialRampToValueAtTime(0.0001, end + release);
 
-    // 基波（三角波）
-    const osc1 = ctx.createOscillator();
-    osc1.type = 'triangle';
-    osc1.frequency.value = freq;
-    osc1.connect(gain);
-    osc1.start(start);
-    osc1.stop(start + dur + release + 0.02);
+    // 随余振衰减的亮度:低通截止从明亮缓慢收暗(高次分音先消失,接近钢琴本色)
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.Q.value = 0.5;
+    const cutoffStart = Math.min(9500, Math.max(3000, 2200 + freq * 8));
+    const cutoffEnd = Math.max(650, cutoffStart * 0.35);
+    filter.frequency.setValueAtTime(cutoffStart, start);
+    filter.frequency.exponentialRampToValueAtTime(cutoffEnd, end + release + 0.02);
+    gain.connect(filter);
+    filter.connect(master);
 
-    // 二次谐波（正弦，增加亮度）
-    const osc2 = ctx.createOscillator();
-    osc2.type = 'sine';
-    osc2.frequency.value = freq * 2;
-    const gain2 = ctx.createGain();
-    gain2.gain.value = 0.18;
-    osc2.connect(gain2);
-    gain2.connect(gain);
-    osc2.start(start);
-    osc2.stop(start + dur + release + 0.02);
+    // 双弦轻微失谐(±2.5 cents):产生自然拍频,不再是单一电子振荡器
+    const wave = this.getPianoWave(ctx, midi);
+    const oscA = ctx.createOscillator();
+    oscA.setPeriodicWave(wave);
+    oscA.frequency.value = freq;
+    oscA.detune.value = STRING_DETUNE_CENTS;
+    oscA.connect(gain);
+    oscA.start(start);
+    oscA.stop(end + release + 0.02);
 
-    const endAt = start + dur + release + 0.02;
-    const entry = { osc: osc1, gain, endAt };
+    const oscB = ctx.createOscillator();
+    oscB.setPeriodicWave(wave);
+    oscB.frequency.value = freq;
+    oscB.detune.value = -STRING_DETUNE_CENTS;
+    oscB.connect(gain);
+    oscB.start(start);
+    oscB.stop(end + release + 0.02);
+
+    const endAt = end + release + 0.02;
+    const entry = { osc: oscA as AudioScheduledSourceNode, gain, endAt };
     this.activeOscs.push(entry);
-    osc1.onended = () => {
+    oscA.onended = () => {
       const k = this.activeOscs.indexOf(entry);
       if (k >= 0) this.activeOscs.splice(k, 1);
     };
-    // osc2 不单独跟踪（随 gain 一起淡出）
+    // oscB 不单独跟踪（随 gain 一起淡出）
+
+    // 琴槌敲击瞬态:极短低通噪声(约 9ms)
+    const noiseSrc = ctx.createBufferSource();
+    noiseSrc.buffer = this.getNoiseBuffer(ctx);
+    const nGain = ctx.createGain();
+    const ng = nGain.gain;
+    ng.setValueAtTime(0.0001, start);
+    ng.exponentialRampToValueAtTime(HAMMER_NOISE_AMP, start + 0.001);
+    ng.exponentialRampToValueAtTime(0.0001, start + 0.009);
+    noiseSrc.connect(nGain);
+    nGain.connect(master);
+    noiseSrc.start(start);
+    noiseSrc.stop(start + 0.02);
+    const noiseEntry = { osc: noiseSrc as AudioScheduledSourceNode, gain: nGain, endAt: start + 0.02 };
+    this.activeOscs.push(noiseEntry);
+    noiseSrc.onended = () => {
+      const k = this.activeOscs.indexOf(noiseEntry);
+      if (k >= 0) this.activeOscs.splice(k, 1);
+    };
   }
 
   private stopAllOscs(): void {
@@ -441,5 +619,15 @@ export class Player {
       } catch { /* already stopped */ }
     }
     this.activeOscs = [];
+    // 清掉混响尾音(暂停/重播时不要残留上一段的 room tail)
+    if (this.reverbWet) {
+      try {
+        const w = this.reverbWet.gain;
+        w.cancelScheduledValues(now);
+        w.setValueAtTime(w.value, now);
+        w.linearRampToValueAtTime(0.0001, now + 0.04);
+        w.linearRampToValueAtTime(REVERB_WET_LEVEL, now + 0.12);
+      } catch { /* ignore */ }
+    }
   }
 }
