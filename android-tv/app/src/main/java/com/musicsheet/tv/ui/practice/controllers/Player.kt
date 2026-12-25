@@ -6,7 +6,6 @@ import com.musicsheet.tv.core.model.ActiveStaff
 import com.musicsheet.tv.core.model.Note
 import com.musicsheet.tv.core.model.Piece
 import com.musicsheet.tv.core.model.durationBeats
-import com.musicsheet.tv.core.model.isChordTail
 import com.musicsheet.tv.core.model.noteStartBeats
 import com.musicsheet.tv.core.model.totalBeatsOf
 import kotlin.math.max
@@ -194,8 +193,9 @@ class Player(private val synth: SynthEngine) {
         val starts = noteStartBeats(tmp)
         val raw = notes.mapIndexed { i, n ->
             val d = durationBeats(n)
-            val tail = isChordTail(n, if (i > 0) notes[i - 1] else null)
-            Triple(starts[i], if (tail) starts[i] else starts[i] + d, d)
+            // 和弦尾音 startBeat 与首音相同(noteStartBeats 已处理)，
+            // endBeat 同样按自身时值算，和弦所有声部都要进入调度发声。
+            Triple(starts[i], starts[i] + d, d)
         }
         // 时隙分组(同 chordId 连续)
         data class Slot(val a0: Int, val a1: Int)

@@ -8,7 +8,7 @@
 //   resume 从该 beat 重启；seek 直接 playFrom(beat)。
 
 import { durationBeats, Note, Piece, beatsPerBar } from '../core/types';
-import { isChordTail, snapBeat, BEAT_EPS, totalBeats, noteStartBeats } from '../core/model';
+import { snapBeat, BEAT_EPS, totalBeats, noteStartBeats } from '../core/model';
 
 export type PlayState = 'stopped' | 'playing' | 'paused';
 
@@ -106,9 +106,9 @@ export class Player {
     const starts = noteStartBeats({ ...piece, notes });
     const raw: { start: number; end: number }[] = notes.map((n, i) => {
       const d = durationBeats(n);
-      const tail = isChordTail(n, i > 0 ? notes[i - 1] : null);
-      // 尾音 endBeat 不参与调度(voiceBeats=0 由后续 tie 逻辑处理),这里给个安全值
-      return { start: starts[i], end: tail ? starts[i] : starts[i] + d };
+      // 和弦尾音 startBeat 与首音相同(noteStartBeats 已处理),
+      // endBeat 同样按自身时值算,才能让和弦所有声部都进入调度发声。
+      return { start: starts[i], end: starts[i] + d };
     });
 
     // tie 链:把「终点音」voiceBeats 清零、「起点音」吃掉整链时长。
