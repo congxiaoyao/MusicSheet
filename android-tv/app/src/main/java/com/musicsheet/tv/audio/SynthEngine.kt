@@ -47,6 +47,9 @@ class SynthEngine {
         private const val STRING_WEIGHT_B = 0.48
         private const val HAMMER_NOISE_AMP = 0.032
         private const val REVERB_WET = 0.03
+        // AudioTrack 时间戳到扬声器/功放/DSP 还有一小段固有延迟;UI 可听时钟再保守滞后一点,
+        // 避免播放头视觉比实际听到的声音略快(约 30~50ms)。
+        private const val AUDIBLE_SINK_LAG_SEC = 0.045
 
         private const val SIN_TABLE_SIZE = 4096
         private const val SIN_TABLE_MASK = SIN_TABLE_SIZE - 1
@@ -332,25 +335,29 @@ class SynthEngine {
         val t = track ?: return wallSec
         val nowNs = System.nanoTime()
         val gen = sessionGen
-        if (tsGen == gen && tsNanoTime > 0L) {
+        val rawSec = if (tsGen == gen && tsNanoTime > 0L) {
             val frames = tsFramePosition +
                 (nowNs - tsNanoTime) * SAMPLE_RATE / 1_000_000_000.0
             val maxFrames = wallSec * SAMPLE_RATE
-            return frames.coerceIn(0.0, maxFrames) / SAMPLE_RATE
+            frames.coerceIn(0.0, maxFrames) / SAMPLE_RATE
+        } else {
+            val head = try {
+                t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            } catch (_: Throwable) { 0L }
+            when {
+                head > 0L -> head.toDouble() / SAMPLE_RATE
+                // 刚 start 尚未有任何播放进度:返回 0,UI 会停在起始拍直到声音真正开始。
+                // 若设备长期既无 timestamp 也无 playbackHead(>1s),则退回墙钟并扣掉缓冲延迟兜底。
+                wallSec > 1.0 -> {
+                    val bufferSec = try {
+                        t.bufferSizeInFrames.toDouble() / SAMPLE_RATE
+                    } catch (_: Throwable) { 0.15 }
+                    wallSec - bufferSec.coerceIn(0.05, 0.3)
+                }
+                else -> 0.0
+            }
         }
-        val head = try {
-            t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-        } catch (_: Throwable) { 0L }
-        if (head > 0L) return head.toDouble() / SAMPLE_RATE
-        // 刚 start 尚未有任何播放进度:返回 0,UI 会停在起始拍直到声音真正开始。
-        // 若设备长期既无 timestamp 也无 playbackHead(>1s),则退回墙钟并扣掉缓冲延迟兜底。
-        if (wallSec > 1.0) {
-            val bufferSec = try {
-                t.bufferSizeInFrames.toDouble() / SAMPLE_RATE
-            } catch (_: Throwable) { 0.15 }
-            return (wallSec - bufferSec.coerceIn(0.05, 0.3)).coerceAtLeast(0.0)
-        }
-        return 0.0
+        return (rawSec - AUDIBLE_SINK_LAG_SEC).coerceAtLeast(0.0)
     }
 
     /** @deprecated 保留旧调用兼容;渲染调度请用 renderTimeSec(),UI 请用 audibleTimeSec()。 */

@@ -131,14 +131,27 @@ export class Player {
   isPlaying(): boolean { return this.state === 'playing'; }
   getTotalBeats(): number { return this.totalBeats; }
 
-  /** 当前 score-beat（播放/暂停态有效；停止态为 0） */
+  /** 浏览器/设备输出延迟（秒）:AudioContext 时钟领先真正听到声音的量。 */
+  private outputLatencySec(): number {
+    const ctx = this.ctx;
+    if (!ctx) return 0;
+    const out = (ctx as AudioContext & { outputLatency?: number }).outputLatency;
+    if (typeof out === 'number' && Number.isFinite(out) && out > 0) return Math.min(out, 0.25);
+    if (typeof ctx.baseLatency === 'number' && Number.isFinite(ctx.baseLatency) && ctx.baseLatency > 0) {
+      return Math.min(ctx.baseLatency, 0.25);
+    }
+    return 0;
+  }
+
+  /** 当前 score-beat（播放/暂停态有效；停止态为 0）
+   *  播放态用 ctx 时钟扣掉输出延迟,对齐“实际听到”的声音而不是排程时间。 */
   getCurrentBeat(): number {
     if (this.state === 'stopped') return 0;
     if (this.state === 'paused') return this.startBeat;
     const ctx = this.ctx!;
-    const elapsed = ctx.currentTime - this.startCtxTime;
+    const elapsed = ctx.currentTime - this.startCtxTime - this.outputLatencySec();
     const beats = this.startBeat + elapsed * (this.bpm / 60);
-    return Math.min(beats, this.totalBeats);
+    return Math.min(Math.max(this.startBeat, beats), this.totalBeats);
   }
 
   /** 计算时间轴：每个音的 [startBeat, endBeat] + tie 合并后的实际发声拍数。
@@ -272,15 +285,17 @@ export class Player {
     const gen = ++this.tickGen;
     const step = () => {
       if (this.state !== 'playing' || gen !== this.tickGen) return;
-      const elapsed = ctx.currentTime - originCtxTime;
+      const elapsedCtx = ctx.currentTime - originCtxTime;
+      // 排程用 ctx 时钟(音符 startCtx 也挂在 ctx 时钟上),提前 0.5s 补音符;
+      // UI/高亮用扣掉输出延迟后的“可听拍”,与真正出声对齐。
+      const beatCtx = Math.max(this.startBeat, elapsedCtx / secPerBeat);
+      this.scheduleAhead(beatCtx);
+      const elapsed = elapsedCtx - this.outputLatencySec();
       // beat 不低于 startBeat:playFrom 用 60ms 前瞻调度音频(startCtxTime=now+0.06),
       // 但这 60ms 窗口内 elapsed < startBeat*secPerBeat → beat < startBeat,会让 UI 高亮
       // 回退到上一个音(seek 后播放头"往回退一下")。前瞻是音频调度用的,UI 应停在 seek 位置
       // 直到音频真正开始(elapsed ≥ startBeat*secPerBeat)。
       const beat = Math.max(this.startBeat, elapsed / secPerBeat);
-
-      // 懒调度补充窗口内的后续音符
-      this.scheduleAhead(beat);
 
       // 高亮推进：检测进入新音区间
       const idx = this.noteIndexAtBeat(beat);

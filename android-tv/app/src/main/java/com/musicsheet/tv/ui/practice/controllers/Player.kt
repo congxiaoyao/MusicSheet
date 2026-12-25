@@ -86,7 +86,9 @@ class Player(private val synth: SynthEngine) {
         // 60ms look-ahead 缓冲
         val scheduleNow = synth.renderTimeSec()
         val startSynthTime = scheduleNow + 0.06
-        originSynthTime = startSynthTime - startBeat * secPerBeat
+        // 音符实际落在 synth 样本流的 0.06 + noteStartSec;audibleTimeSec 是样本流已呈现位置,
+        // 因此 beat=0 应映射到 0.06 - startBeat*secPerBeat(不能带 scheduleNow 墙钟偏移)。
+        originSynthTime = 0.06 - startBeat * secPerBeat
 
         // 调度所有"在 beat 之后才结束"的音
         for (e in schedule) {
