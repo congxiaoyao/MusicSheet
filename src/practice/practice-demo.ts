@@ -14,10 +14,10 @@ import '../style.css';
 import { KEYS } from '../core/theory';
 import { Score, rangeToPiece } from '../core/score';
 import { Note } from '../core/types';
-import { durationBeats } from '../core/types';
-import { noteStartBeats, BEAT_EPS } from '../core/model';
-import { buildKeyboard, whiteKeyRange, rangeFromWhites, ActiveNote } from './keyboard';
+import { noteStartBeats } from '../core/model';
+import { buildKeyboard, whiteKeyRange, rangeFromWhites } from './keyboard';
 import { buildWaterfall, parseFallNotes, FallNote } from './waterfall';
+import { computeActiveMidis, ActiveStaff } from './active-midis';
 import { KeyRange } from './key-coords';
 
 // ── 曲子数据(复用 demo.ts 的三首曲子) ────────────────────
@@ -64,55 +64,11 @@ const songs: Record<string, Score> = {
   ]},
 };
 
-// ── controller 端:算当前响的音(原始 midi + 左右手) ────────
-// 复刻 playback-card L377-397 的思路,但返回原始 midi(不做 highlightMidi 映射),
-// 且带左右手标识(treble=R, bass=L),供键盘高亮上色。
-// 用整曲 treble/bass Piece + noteStartBeats 反查当前 beat 落在哪个音。
+// ── controller 端:当前响的音(原始 midi + 左右手) ────────
+// 复用 active-midis.ts 的纯函数(与正式练琴页同一实现:逐音按 [start, start+dur) 判定，
+// 与 waterfall 同源,且重复 chordId 不会跨时间位串组)。
 
-interface StaffSched {
-  notes: Note[];
-  starts: number[];
-  hand: 'R' | 'L';
-}
-
-/** 算 beat 落在哪个音(行内局部 idx)。返回 -1 = 该 beat 不在任何音发声区间内。
- *  复刻 score-sheet.ts noteIndexAtBeat:找最后一个 startBeat ≤ beat 且 beat 仍在 [start, start+dur) 内的音。 */
-function noteIndexAtBeat(beat: number, starts: number[], notes: Note[]): number {
-  if (starts.length === 0) return -1;
-  for (let i = 0; i < starts.length; i++) {
-    if (starts[i] > beat + BEAT_EPS) break;
-    const dur = durationBeats(notes[i]);
-    if (beat < starts[i] + dur - BEAT_EPS) return i;
-  }
-  return -1;
-}
-
-/** 和弦扩展:同 chordId 的音都收集(复刻 playback-card L384-388 + score-sheet expand)。 */
-function collectChord(notes: Note[], idx: number): number[] {
-  if (idx < 0 || idx >= notes.length) return [];
-  const head = notes[idx];
-  if (head.midi === null) return [];
-  if (!head.chordId) return [head.midi];
-  const out: number[] = [];
-  for (const n2 of notes) {
-    if (n2.chordId === head.chordId && n2.midi !== null) out.push(n2.midi);
-  }
-  return out;
-}
-
-/** controller 每帧算当前响的原始 midi 集合(带左右手)。
- *  handFilter 过滤:单手隔离时只收那只手。 */
-function computeActiveMidis(beat: number, staffs: StaffSched[], handFilter: 'both' | 'R' | 'L'): ActiveNote[] {
-  const out: ActiveNote[] = [];
-  for (const st of staffs) {
-    if (handFilter !== 'both' && st.hand !== handFilter) continue;
-    const idx = noteIndexAtBeat(beat, st.starts, st.notes);
-    for (const midi of collectChord(st.notes, idx)) {
-      out.push({ midi, hand: st.hand });
-    }
-  }
-  return out;
-}
+// (computeActiveMidis 从 active-midis.ts import;staff 结构用 ActiveStaff)
 
 // ── 持久化(controller 职责) ──────────────────────────────
 const LS_PREFIX = 'musicsheet:practice:';
@@ -155,7 +111,7 @@ function main() {
   const BPM = 100;
 
   // 算当前曲子的整曲 treble/bass 调度(供 computeActiveMidis)。
-  function buildStaffs(score: Score): StaffSched[] {
+  function buildStaffs(score: Score): ActiveStaff[] {
     const total = score.meta.totalMeasures;
     const tp = rangeToPiece(score, 0, total, 'treble');
     const bp = rangeToPiece(score, 0, total, 'bass');
@@ -186,7 +142,7 @@ function main() {
 
   // 方块音符
   let fallNotes: FallNote[] = parseFallNotes(score);
-  let staffs: StaffSched[] = buildStaffs(score);
+  let staffs: ActiveStaff[] = buildStaffs(score);
 
   // ── 键盘组件 ──
   const keyboard = buildKeyboard(

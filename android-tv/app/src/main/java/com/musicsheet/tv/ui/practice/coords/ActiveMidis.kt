@@ -30,22 +30,41 @@ fun noteIndexAtBeat(beat: Double, starts: List<Double>, notes: List<Note>): Int 
     return -1
 }
 
-/** 和弦扩展:同 chordId 的音都收集 */
-fun collectChordNotes(notes: List<Note>, idx: Int): List<Note> {
+/** 和弦扩展:返回与 head 同一「时间位」的和弦音。
+ *  不能只按 `n.chordId == head.chordId` 扫描整组 notes —— 曲谱可能在不同小节/时间位复用同一
+ *  chordId(如每小节都从 c1/c2 重新编号),那会把别的时间位的音也收进来。
+ *  传入 starts 时限定同 chordId 且起始拍相同;未传时只取紧邻的连续同 chordId 组(对齐 Web /
+ *  model.chordGroups 的时隙分组)。 */
+fun collectChordNotes(notes: List<Note>, idx: Int, starts: List<Double>? = null): List<Note> {
     if (idx < 0 || idx >= notes.size) return emptyList()
     val head = notes[idx]
     if (head.midi == null) return emptyList()
     if (head.chordId == null) return listOf(head)
     val out = mutableListOf<Note>()
-    for (n in notes) {
-        if (n.chordId == head.chordId && n.midi != null) out.add(n)
+    if (starts != null && starts.size == notes.size) {
+        val headStart = starts[idx]
+        for (i in notes.indices) {
+            val n = notes[i]
+            if (n.chordId == head.chordId && n.midi != null && kotlin.math.abs(starts[i] - headStart) <= BEAT_EPS) {
+                out.add(n)
+            }
+        }
+        return out
+    }
+    var l = idx
+    while (l > 0 && notes[l - 1].chordId == head.chordId) l--
+    var r = idx
+    while (r + 1 < notes.size && notes[r + 1].chordId == head.chordId) r++
+    for (i in l..r) {
+        val n = notes[i]
+        if (n.midi != null) out.add(n)
     }
     return out
 }
 
-/** 和弦扩展:同 chordId 的音都收集 */
-fun collectChordMidis(notes: List<Note>, idx: Int): List<Int> =
-    collectChordNotes(notes, idx).mapNotNull { it.midi }
+/** 和弦扩展:返回同时间位和弦音的 midi(见 [collectChordNotes]) */
+fun collectChordMidis(notes: List<Note>, idx: Int, starts: List<Double>? = null): List<Int> =
+    collectChordNotes(notes, idx, starts).mapNotNull { it.midi }
 
 /** controller 每帧算当前正在响的原始 midi 集合(带左右手) */
 fun computeActiveMidis(

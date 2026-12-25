@@ -60,6 +60,23 @@ class ActiveMidisTest {
         assertTrue(collectChordMidis(notes, 0).isEmpty())
     }
 
+    @Test fun collectChordMidis_duplicateChordIdDoesNotCrossSlots() {
+        // 两小节复用同一 chordId "c1"（不同时间位、不同音高），不能跨位串组。
+        val notes = listOf(
+            q(60).copy(chordId = "c1"),
+            q(64).copy(chordId = "c1"),
+            q(67),
+            q(62).copy(chordId = "c1"),
+            q(66).copy(chordId = "c1"),
+        )
+        val starts = listOf(0.0, 0.0, 1.0, 4.0, 4.0)
+        assertEquals(setOf(60, 64), collectChordMidis(notes, 0, starts).toSet())
+        assertEquals(setOf(62, 66), collectChordMidis(notes, 3, starts).toSet())
+        // 无 starts 走连续组兜底，同样不跨组。
+        assertEquals(setOf(60, 64), collectChordMidis(notes, 0).toSet())
+        assertEquals(setOf(62, 66), collectChordMidis(notes, 3).toSet())
+    }
+
     // ── computeActiveMidis(手过滤 + 共享区间) ───────────────────
 
     @Test fun computeActiveMidis_both() {
@@ -102,5 +119,30 @@ class ActiveMidisTest {
         assertEquals(64, computeActiveMidis(2.5, listOf(treble), 'B')[0].midi)
         // beat 3.5 无音
         assertTrue(computeActiveMidis(3.5, listOf(treble), 'B').isEmpty())
+    }
+
+    @Test fun computeActiveMidis_duplicateChordIdDoesNotCrossSlots() {
+        // 同 chordId 在两小节不同时间位出现：每个 beat 只亮当前时间位的音。
+        val notes = listOf(
+            q(60).copy(chordId = "c1"),
+            q(64).copy(chordId = "c1"),
+            q(67),
+            q(62).copy(chordId = "c1"),
+            q(66).copy(chordId = "c1"),
+        )
+        val treble = ActiveStaffInput(notes, listOf(0.0, 0.0, 1.0, 4.0, 4.0), 'R')
+        assertEquals(setOf(60, 64), computeActiveMidis(0.25, listOf(treble), 'B').map { it.midi }.toSet())
+        assertEquals(setOf(62, 66), computeActiveMidis(4.25, listOf(treble), 'B').map { it.midi }.toSet())
+    }
+
+    @Test fun computeActiveMidis_sameBeatDifferentChordsBothActive() {
+        // 同拍重叠但 chordId 不同/缺失：与 waterfall 逐音区间同源，都要亮。
+        val notes = listOf(
+            q(60).copy(chordId = "c1"),
+            q(64).copy(chordId = "c2"),
+            q(67),
+        )
+        val treble = ActiveStaffInput(notes, listOf(0.0, 0.0, 1.0), 'R')
+        assertEquals(setOf(60, 64), computeActiveMidis(0.25, listOf(treble), 'B').map { it.midi }.toSet())
     }
 }

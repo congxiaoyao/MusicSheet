@@ -1259,17 +1259,25 @@ export function buildScoreSheet(
       const bStarts = noteStartBeats(sys.bassPiece);
       const tIdx = noteIndexAtBeat(beatInLine, tStarts, sys.treblePiece.notes);
       const bIdx = noteIndexAtBeat(beatInLine, bStarts, sys.bassPiece.notes);
-      // 和弦扩展:同 chordId 的音都高亮。
-      const expand = (notes: Note[], idx: number): Set<number> => {
+      // 和弦扩展:同 chordId 且同一时间位的音都高亮。
+      // 不能只按 chordId 全行扫描 —— 行内多个小节可能复用同一 chordId(如每小节 c1/c2),
+      // 会把别的小节的符头也点亮;用 starts 限定与当前音同一 startBeat。
+      const expand = (notes: Note[], idx: number, starts: number[]): Set<number> => {
         const s = new Set<number>();
         if (idx < 0) return s;
         const cid = notes[idx]?.chordId;
-        if (cid) { for (let i = 0; i < notes.length; i++) if (notes[i].chordId === cid) s.add(i); }
-        else s.add(idx);
+        if (!cid) { s.add(idx); return s; }
+        const headStart = starts[idx];
+        for (let i = 0; i < notes.length; i++) {
+          if (notes[i].chordId !== cid) continue;
+          if (headStart !== undefined && starts[i] !== undefined
+            && Math.abs(starts[i] - headStart) > BEAT_EPS) continue;
+          s.add(i);
+        }
         return s;
       };
-      const hiTreble = expand(sys.treblePiece.notes, tIdx);
-      const hiBass = expand(sys.bassPiece.notes, bIdx);
+      const hiTreble = expand(sys.treblePiece.notes, tIdx, tStarts);
+      const hiBass = expand(sys.bassPiece.notes, bIdx, bStarts);
       // 仅当高亮集合变化时更新 DOM(避免每帧无谓 querySelectorAll)。
       if (!setEq(hiTreble, lastHiTreble) || !setEq(hiBass, lastHiBass) || sysIdx !== lastSysIdx) {
         updateHighlight(sysIdx, hiTreble, hiBass);

@@ -682,13 +682,20 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.highlightStaff(
     val starts = com.musicsheet.tv.core.model.noteStartBeats(piece)
     val curIdx = com.musicsheet.tv.ui.practice.coords.noteIndexAtBeat(beatInSys, starts, piece.notes)
     if (curIdx < 0) return
-    // 和弦:同 chordId 全部高亮(对齐 Web expand())。逐个用其真实 noteX 重绘 accent 色 glyph。
+    // 和弦:同 chordId 且同一时间位的全部高亮(对齐 Web expand())。逐个用其真实 noteX 重绘 accent 色 glyph。
+    // 不能只按 chordId 全行扫描 —— 同 system 内不同小节可能复用同一 chordId,需用 starts 限定同起始拍。
     val ss = layout.staffSpace
     val fs = (layout.fontSize * scale).toFloat()
     val notes = piece.notes
     val chordId = notes[curIdx].chordId
     val indices = if (chordId != null) {
-        notes.indices.filter { notes[it].chordId == chordId }
+        val headStart = starts.getOrNull(curIdx)
+        val eps = com.musicsheet.tv.core.model.BEAT_EPS
+        notes.indices.filter { i ->
+            if (notes[i].chordId != chordId) return@filter false
+            val st = starts.getOrNull(i)
+            headStart == null || st == null || kotlin.math.abs(st - headStart) <= eps
+        }
     } else listOf(curIdx)
     for (i in indices) {
         val n = notes[i]
