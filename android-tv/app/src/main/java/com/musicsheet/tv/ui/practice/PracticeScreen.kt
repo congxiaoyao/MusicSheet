@@ -1,34 +1,44 @@
 package com.musicsheet.tv.ui.practice
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
-import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.width
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.musicsheet.tv.core.model.KeyName
 import com.musicsheet.tv.core.model.ActiveStaff
 import com.musicsheet.tv.core.model.Piece
@@ -40,6 +50,7 @@ import com.musicsheet.tv.ui.practice.coords.computeAutoRange
 import com.musicsheet.tv.ui.practice.widgets.HandFilter
 import com.musicsheet.tv.ui.practice.widgets.Keyboard
 import com.musicsheet.tv.ui.practice.widgets.PracticeControls
+import com.musicsheet.tv.ui.practice.widgets.PlayState
 import com.musicsheet.tv.ui.practice.widgets.ScoreSheet
 import com.musicsheet.tv.ui.practice.widgets.Waterfall
 import com.musicsheet.tv.ui.practice.widgets.parseFallNotes
@@ -62,11 +73,123 @@ fun PracticeScreen(
     modifier: Modifier = Modifier,
 ) {
     LaunchedEffect(scoreId) { viewModel.load(scoreId) }
+    // 离开练琴页时取消"左右切播放头停顿后续播"任务,防止回到曲库后自动出声
+    DisposableEffect(scoreId) {
+        onDispose { viewModel.cancelPlayheadResume() }
+    }
     val state by viewModel.state.collectAsState()
     // 【P2-5】高频 beat 独立订阅 —— 与 state 解耦,顶栏/设置浮层只依赖 state(过小节才变),
     //   只有谱面/瀑布/键盘这三个逐帧绘制的组件读 currentBeat。
     val currentBeat by viewModel.beat.collectAsState()
     val score = state.score
+
+    val sheetLayout = remember(score, state.scoreWidthDp, state.scoreMode) {
+        score?.let { computeSheetLayout(it, state.scoreWidthDp.toDouble()) }
+    }
+    val playFocusRequester = remember { FocusRequester() }
+    val playheadFocusRequester = remember { FocusRequester() }
+    var playheadFocused by remember { mutableStateOf(false) }
+    var playButtonFocused by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+
+    // 播放头 D-pad 导航:只用真实音符 onset(跳过休止符);AB 循环开启时限制在选区内。
+    val navOnsets = remember(sheetLayout) { buildPlayheadNavOnsets(sheetLayout) }
+    val navBpb = score?.let { beatsPerBar(it.meta.time).toDouble() } ?: 4.0
+    val abNavRange = if (state.abState.on && state.abState.selection != null) {
+        val sel = state.abState.selection!!
+        sel.startMeasure * navBpb to (sel.endMeasure + 1) * navBpb
+    } else null
+    val navBeats = remember(navOnsets, abNavRange) {
+        val range = abNavRange
+        if (range == null) navOnsets else navOnsets.filter {
+            it.beat >= range.first - com.musicsheet.tv.core.model.BEAT_EPS &&
+                it.beat < range.second - com.musicsheet.tv.core.model.BEAT_EPS
+        }
+    }
+    val beatNow = currentBeat.toDouble()
+    val curSysIdx = if (sheetLayout != null && sheetLayout.systems.isNotEmpty()) {
+        sheetLayout.systems.indexOfFirst { beatNow >= it.beatStart && beatNow < it.beatEnd }
+    } else -1
+
+    fun exitPlayheadFocus() {
+        playheadFocused = false
+        runCatching { playFocusRequester.requestFocus() }
+    }
+
+    fun enterPlayheadFocus() {
+        playheadFocused = true
+        runCatching { playheadFocusRequester.requestFocus() }
+    }
+
+    fun movePlayheadHorizontal(delta: Int) {
+        if (navBeats.isEmpty()) return
+        val cur = viewModel.currentBeatNow()
+        val eps = 0.01
+        // 先找当前所在 onset(anchor),再按 ←/→ 取前一个/后一个 onset:
+        // 播放中 beat 往往落在音符中段,旧的 "<cur" 逻辑会只退到本音开头(往左几乎切不动)。
+        var anchor = -1
+        for (i in navBeats.indices) {
+            if (navBeats[i].beat <= cur + eps) anchor = i else break
+        }
+        val targetIdx = if (delta > 0) {
+            if (anchor >= 0) anchor + 1 else 0
+        } else {
+            anchor - 1
+        }
+        val target = navBeats.getOrNull(targetIdx) ?: return
+        // 播放中左右切:先停在目标音 500ms(期间可连续切),结束后自动续播
+        viewModel.seekByPlayhead(target.beat, pauseThenResume = true)
+    }
+
+    fun movePlayheadVertical(delta: Int) {
+        val layout = sheetLayout ?: return
+        if (layout.systems.isEmpty()) return
+        val cur = viewModel.currentBeatNow()
+        var sysIdx = layout.systems.indexOfFirst { cur >= it.beatStart && cur < it.beatEnd }
+        if (sysIdx < 0) sysIdx = layout.systems.lastIndex
+        val targetSys = sysIdx + delta
+        if (targetSys < 0) {
+            // 首行再按上:焦点回顶栏(对齐需求:上→首行→顶栏)
+            exitPlayheadFocus()
+            return
+        }
+        if (targetSys >= layout.systems.size) return
+        val curSys = layout.systems[sysIdx]
+        val anchorX = navOnsets.lastOrNull {
+            it.sysIdx == sysIdx && it.beat <= cur + com.musicsheet.tv.core.model.BEAT_EPS
+        }?.x ?: curSys.trebleLayout.contentLeft
+        val targets = navBeats.filter { it.sysIdx == targetSys }
+        val target = targets.minByOrNull { kotlin.math.abs(it.x - anchorX) } ?: return
+        viewModel.seekByPlayhead(target.beat, pauseThenResume = false)
+    }
+
+    fun handleBack() {
+        when {
+            state.abGridMarking -> viewModel.toggleAbGridMarking()
+            state.seekMode -> viewModel.toggleSeekMode()
+            playheadFocused -> exitPlayheadFocus()
+            state.settingsOpen -> viewModel.toggleSettings()
+            state.abPanelOpen -> viewModel.toggleAbPanel()
+            else -> onBack()
+        }
+    }
+
+    // 首次进入/从曲库重新进入练琴页:焦点落在播放按钮上。
+    // 同一首曲子回来时 ViewModel 复用、score 已就绪,AnimatedContent 过渡期间 requestFocus
+    // 可能被旧页面焦点恢复覆盖;这里按帧重试直到播放按钮真正拿到焦点(用户移到播放头则停手)。
+    LaunchedEffect(score?.meta?.id) {
+        if (score != null) {
+            repeat(24) {
+                withFrameNanos { }
+                if (playheadFocused || playButtonFocused) return@LaunchedEffect
+                runCatching { playFocusRequester.requestFocus() }
+                withFrameNanos { }
+                if (playButtonFocused) return@LaunchedEffect
+            }
+        }
+    }
+    // BackHandler 兜底:确保返回键不会直接退出 app(预览事件未送达时也能回上一页/顶栏)
+    BackHandler { handleBack() }
 
     Box(modifier = modifier
         .fillMaxSize()
@@ -80,37 +203,58 @@ fun PracticeScreen(
         .onPreviewKeyEvent { key ->
             // 只处理 ACTION_DOWN(避免 DOWN+UP 重复触发)
             if (key.nativeKeyEvent.action != android.view.KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+            val kc = key.nativeKeyEvent.keyCode
             // AB 网格标记模式:←/→ 移网格光标,OK 标 A/B,BACK 退出
             if (state.abGridMarking) {
-                when (key.nativeKeyEvent.keyCode) {
+                return@onPreviewKeyEvent when (kc) {
                     android.view.KeyEvent.KEYCODE_DPAD_LEFT -> { viewModel.moveAbGrid(-1); true }
                     android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> { viewModel.moveAbGrid(1); true }
                     android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER -> { viewModel.confirmAbGrid(); true }
-                    android.view.KeyEvent.KEYCODE_BACK -> { viewModel.toggleAbGridMarking(); true }
+                    android.view.KeyEvent.KEYCODE_BACK -> { handleBack(); true }
                     else -> false
                 }
-            } else
+            }
             // seek 模式:←/→ 移光标,OK 确认 seek,BACK 退出
-            when (key.nativeKeyEvent.keyCode) {
-                android.view.KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if (state.seekMode) { viewModel.moveCursor(-1); true } else false
+            if (state.seekMode) {
+                return@onPreviewKeyEvent when (kc) {
+                    android.view.KeyEvent.KEYCODE_DPAD_LEFT -> { viewModel.moveCursor(-1); true }
+                    android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> { viewModel.moveCursor(1); true }
+                    android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER -> { viewModel.confirmSeek(); true }
+                    android.view.KeyEvent.KEYCODE_BACK -> { handleBack(); true }
+                    android.view.KeyEvent.KEYCODE_MENU -> { viewModel.toggleSeekMode(); true }
+                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY -> { viewModel.togglePlay(); true }
+                    else -> false
                 }
-                android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (state.seekMode) { viewModel.moveCursor(1); true } else false
-                }
-                android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER -> {
-                    if (state.seekMode) { viewModel.confirmSeek(); true } else false
-                }
-                android.view.KeyEvent.KEYCODE_BACK -> {
-                    if (state.seekMode) { viewModel.toggleSeekMode(); true } else false
-                }
-                android.view.KeyEvent.KEYCODE_MENU -> {
-                    viewModel.toggleSeekMode(); true
-                }
+            }
+            when (kc) {
+                android.view.KeyEvent.KEYCODE_BACK -> { handleBack(); true }
+                android.view.KeyEvent.KEYCODE_MENU -> { viewModel.toggleSeekMode(); true }
                 // 遥控器媒体键(对齐 03 §4.7):PLAY/PAUSE 切换播放
                 android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                android.view.KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                    viewModel.togglePlay(); true
+                android.view.KeyEvent.KEYCODE_MEDIA_PLAY -> { viewModel.togglePlay(); true }
+                android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER -> {
+                    if (playheadFocused) { viewModel.togglePlay(); true } else false
+                }
+                android.view.KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (playheadFocused) { movePlayheadHorizontal(-1); true } else false
+                }
+                android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (playheadFocused) { movePlayheadHorizontal(1); true } else false
+                }
+                android.view.KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (playheadFocused) { movePlayheadVertical(-1); true } else false
+                }
+                android.view.KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (playheadFocused) {
+                        movePlayheadVertical(1); true
+                    } else {
+                        // 顶栏/面板按↓:先让焦点系统找下方可聚焦控件(打开的设置/AB 面板、隐藏播放头焦点框),
+                        // 没有别的可响应时才进播放头 —— 对齐"顶栏按↓没其他响应就进播放头"。
+                        val moved = focusManager.moveFocus(FocusDirection.Down)
+                        if (!moved) enterPlayheadFocus()
+                        true
+                    }
                 }
                 else -> false
             }
@@ -119,7 +263,7 @@ fun PracticeScreen(
         when {
             state.loading -> LoadingView()
             state.error != null -> ErrorView(state.error!!)
-            score != null -> {
+            score != null && sheetLayout != null -> {
                 Column(modifier = Modifier.fillMaxSize()) {
                     // 顶部控制条
                     PracticeControls(
@@ -164,6 +308,8 @@ fun PracticeScreen(
                         onSetScoreWidth = viewModel::setScoreWidth,
                         onSetWhiteW = viewModel::setWhiteW,
                         onSetBaseBpm = viewModel::setBaseBpm,
+                        playFocusRequester = playFocusRequester,
+                        onPlayFocusChanged = { playButtonFocused = it },
                     )
                     // 整体进度条(beat/totalBeats,对齐 03 §4.7 TV 增强)
                     val totalBeats = score.meta.totalMeasures * com.musicsheet.tv.core.model.beatsPerBar(score.meta.time).toFloat()
@@ -215,22 +361,13 @@ fun PracticeScreen(
                         // 谱表(居中定宽列,可滚动)。scoreWidth 是 Web px → 转 Dp 给 Modifier.width 用。
                         val lineWidthDp = with(LocalDensity.current) { state.scoreWidthDp.toFloat().toDp() }
                         val scrollState = rememberScrollState()
-                        // 【P0-2】谱面宽度联动:直接传 scoreWidthDp(dp ≈ Web CSS px 语义)给 planSystems 做装箱,
-                        //   去掉旧的 ×3 魔法系数 —— 旧值 640..1056 ×3 = 1920..3168 全被 clamp 到 1200,
-                        //   导致装箱宽恒定、"宽度"三档只改整体缩放而不改每行小节数(与 Web 行为不一致)。
-                        val sheetLayout = remember(score, state.scoreWidthDp, state.scoreMode) {
-                            computeSheetLayout(score, state.scoreWidthDp.toDouble())
-                        }
+                        // 【P0-2】谱面宽度联动:sheetLayout 已提到 PracticeScreen 顶层(供播放头 D-pad 导航用)
                         val density = LocalDensity.current
                         // 提词器滚动 + 行底回调链路(对齐 Web computeScrollTarget:1103 / notifyLineLayout:1219)
                         // 换行才滚闸门:lastSysIdx 记上次系统,仅变化时 animateScrollTo(对齐 onTick:1248-1254)
                         var lastSysIdx by remember { mutableStateOf(-1) }
                         // 行底突跳钳制记录(对齐 practice-app.ts updateBounds 换行钳制)
                         var lastLineBottomPx by remember { mutableStateOf(0f) }
-                        val beatDouble = currentBeat.toDouble()
-                        val curSysIdx = if (sheetLayout.systems.isNotEmpty()) {
-                            sheetLayout.systems.indexOfFirst { beatDouble >= it.beatStart && beatDouble < it.beatEnd }
-                        } else -1
                         // scale:显示宽 / 内部宽(对齐 score-sheet height:auto scaleX=scaleY)
                         val layoutWidth = sheetLayout.width.toFloat().coerceAtLeast(1f)
                         val displayWidthPx = with(density) { lineWidthDp.toPx() }
@@ -315,6 +452,9 @@ fun PracticeScreen(
                                 sheetLayout = sheetLayout,
                                 mode = state.scoreMode,
                                 currentBeat = currentBeat,
+                                bpm = state.baseBpm * state.speed,
+                                isPlaying = state.playState == PlayState.PLAYING,
+                                playheadFocused = playheadFocused,
                                 seekMode = state.seekMode,
                                 cursorMeasure = state.cursorMeasure,
                                 abSelection = state.abState.selection,
@@ -410,9 +550,56 @@ fun PracticeScreen(
                         )
                     }
                 }
+                // 隐藏焦点锚点:不抢视觉、不参与布局,只用来承接"谱面播放头焦点",
+                // 让顶栏按钮失去焦点框并让 onFocusChanged 驱动 playheadFocused。
+                Box(
+                    modifier = Modifier
+                        .size(1.dp)
+                        .align(Alignment.Center)
+                        .focusRequester(playheadFocusRequester)
+                        .onFocusChanged { playheadFocused = it.isFocused }
+                        .focusable()
+                )
             }
         }
     }
+}
+
+/** 播放头 D-pad 导航用的 onset(真实音符;x 为谱面内部坐标,跨行按 x 最接近定位同列)。 */
+private data class PlayheadNavOnset(val beat: Double, val x: Double, val sysIdx: Int)
+
+private fun buildPlayheadNavOnsets(
+    layout: com.musicsheet.tv.ui.practice.widgets.ScoreSheetLayout?
+): List<PlayheadNavOnset> {
+    if (layout == null) return emptyList()
+    val raw = ArrayList<PlayheadNavOnset>()
+    layout.systems.forEachIndexed { sysIdx, sys ->
+        val tStarts = com.musicsheet.tv.core.model.noteStartBeats(sys.treblePiece)
+        val tNotes = sys.treblePiece.notes
+        val tX = sys.trebleLayout.noteX
+        for (i in tNotes.indices) {
+            val n = tNotes[i]
+            if (n.midi != null && i < tStarts.size && i < tX.size) {
+                raw.add(PlayheadNavOnset(sys.beatStart + tStarts[i], tX[i], sysIdx))
+            }
+        }
+        val bStarts = com.musicsheet.tv.core.model.noteStartBeats(sys.bassPiece)
+        val bNotes = sys.bassPiece.notes
+        val bX = sys.bassLayout.noteX
+        for (i in bNotes.indices) {
+            val n = bNotes[i]
+            if (n.midi != null && i < bStarts.size && i < bX.size) {
+                raw.add(PlayheadNavOnset(sys.beatStart + bStarts[i], bX[i], sysIdx))
+            }
+        }
+    }
+    raw.sortBy { it.beat }
+    val eps = com.musicsheet.tv.core.model.BEAT_EPS
+    val out = ArrayList<PlayheadNavOnset>(raw.size)
+    for (o in raw) {
+        if (out.isEmpty() || kotlin.math.abs(o.beat - out.last().beat) > eps) out.add(o)
+    }
+    return out
 }
 
 private fun KeyName.wire(): String = when (this) {

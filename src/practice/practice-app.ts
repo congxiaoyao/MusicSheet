@@ -229,6 +229,7 @@ export class PracticeApp {
         onSeek: (beat) => this.onSeekBeat(beat),
       },
     );
+    this.scoreSheet.setBpm(this.baseBpm * this.speed);
 
     // ── 组件:键盘(布局源) ──
     const range = computeAutoRange(this.score);
@@ -426,6 +427,11 @@ export class PracticeApp {
     const ms = this.abIntervalBeats * 60 / this.baseBpm * 1000;
     this.abPausing = true;
     this.player.pause();   // tickLoop 停,onTick 不再被调,组件自动冻结
+    // abPausing 时 onStateChange 会早退,这里显式把乐谱播放头切回非播放态并落位当前音。
+    this.scoreSheet.setPlaying(false);
+    const pausedBeat = this.player.getCurrentBeat();
+    this.currentBeat = pausedBeat;
+    this.scoreSheet.onTick(pausedBeat);
     this.abPauseTimer = setTimeout(() => {
       this.abPauseTimer = null;
       this.abPausing = false;
@@ -436,6 +442,7 @@ export class PracticeApp {
   /** seek 到 beat(保持播放)+ 主动分发该 beat 一帧(确保当帧立即恢复,不等下一帧 rAF)。 */
   private seekAndDispatch(beat: number): void {
     this.player.seek(beat, true);
+    this.scoreSheet.resetPlayhead();
     this.dispatchFrame(beat);
   }
 
@@ -453,6 +460,14 @@ export class PracticeApp {
     // 间隔停顿期间 player 进 paused 态会触发此回调;跳过避免按钮/title 闪烁(间隔结束后自然恢复)。
     if (this.abPausing) return;
     this.playState = state;
+    this.scoreSheet.setPlaying(state === 'playing');
+    if (state === 'paused') {
+      // 暂停瞬间当前帧可能正在往下一音提前过渡:立即按暂停点重算一帧,让指示器
+      // 落回实际暂停的音(不再继续滑向未来音)。
+      const b = this.player.getCurrentBeat();
+      this.currentBeat = b;
+      this.scoreSheet.onTick(b);
+    }
     if (state === 'stopped') {
       this.currentBeat = 0;
       this.keyboard.clearHighlight();
@@ -493,6 +508,7 @@ export class PracticeApp {
     } else {
       // stopped → 从头或从当前位置播。练琴页停止后重头播直觉更好。
       this.player.play(this.piece, this.currentBeat > 0 ? this.currentBeat : 0);
+      this.scoreSheet.resetPlayhead();
     }
   }
 
@@ -523,6 +539,7 @@ export class PracticeApp {
       // 定位到 A 点。
       if (this.abSelection) {
         const a = this.abSelection.startMeasure * this.bpb;
+        this.scoreSheet.resetPlayhead();
         this.player.seek(a, this.player.isPlaying());
       }
     }
@@ -542,6 +559,7 @@ export class PracticeApp {
     this.controls.setAbState({ on: this.abOn, selection: this.abSelection });
     if (this.abOn && this.abSelection) {
       const a = this.abSelection.startMeasure * this.bpb;
+      this.scoreSheet.resetPlayhead();
       this.player.seek(a, this.player.isPlaying());
     }
     this.updateAbVisual();
@@ -579,10 +597,13 @@ export class PracticeApp {
   private onSpeed(s: number): void {
     this.clearAbPauseTimer();
     this.speed = s;
-    this.player.setBpm(this.baseBpm * s);
-    this.controls.setBpm(Math.round(this.baseBpm * s));
+    const bpm = this.baseBpm * s;
+    this.player.setBpm(bpm);
+    this.scoreSheet.setBpm(bpm);
+    this.controls.setBpm(Math.round(bpm));
     if (this.player.isPlaying()) {
       // 变速重排:从当前 beat 重新调度(保持位置不变)。
+      this.scoreSheet.resetPlayhead();
       this.player.seek(this.player.getCurrentBeat(), true);
     }
   }
@@ -629,6 +650,7 @@ export class PracticeApp {
     const totalBeats = this.score.meta.totalMeasures * this.bpb;
     const b = Math.max(0, Math.min(beat, totalBeats));
     const playing = this.player.isPlaying();
+    this.scoreSheet.resetPlayhead();
     this.player.seek(b, playing);
     if (!playing) {
       // 暂停/停止态也更新一帧高亮位置。

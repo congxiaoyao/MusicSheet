@@ -8,6 +8,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import com.musicsheet.tv.core.model.Note
@@ -101,8 +102,12 @@ fun Waterfall(
                 topLeft = Offset(0f, topY),
                 size = androidx.compose.ui.geometry.Size(size.width, hitY - topY),
             )
+            // 对齐 Web .pa-fall 的 overflow:hidden —— 方块只在 [当前行底 topY, 键盘顶 hitY]
+            // 区域内可见;之前 Canvas 满屏没裁切,方块在行底上方也继续画,看起来像从屏幕顶端掉下来。
+            clipRect(left = 0f, top = topY, right = size.width, bottom = hitY) {
+                drawWaterfall(currentBeat.toDouble(), fallNotes, range, whiteW, handFilter, topY, hitY, size.width, fingering, key)
+            }
         }
-        drawWaterfall(currentBeat.toDouble(), fallNotes, range, whiteW, handFilter, topY, hitY, size.width, fingering, key)
     }
 }
 
@@ -147,6 +152,8 @@ private fun DrawScope.drawWaterfall(
 
         val bh = maxOf(BLOCK_H_MIN, (n.duration * PX_PER_BEAT * BLOCK_H_FACTOR).toFloat())
         val yTop = hitY - bh - dist * PX_PER_BEAT
+        // 完全在可视区外(行底上方 / 键盘下方)直接跳过(裁切兜底,省绘制)。
+        if (yTop + bh <= topY || yTop >= hitY) continue
         // 指法映射:cfixed(移调)时把真实 midi 经 highlightMidi 映射到 C 调白键位置。
         // 与键盘高亮同套映射(PracticeScreen activeKeys 也走 highlightMidi),保证方块与琴键落点一致。
         val dispMidi = highlightMidi(n.note, key, fingering) ?: n.midi
@@ -159,10 +166,13 @@ private fun DrawScope.drawWaterfall(
         } else {
             maxOf(0f, 1f - (-dist / n.duration.toFloat()))  // 过去淡出
         }
-        // 顶部 mask:方块顶端在 [topY, topY+maskH] 内线性淡入(从乐谱行底冒出)
-        val maskAlpha = if (yTop < topY + maskH) {
-            (0.22f + ((yTop - topY) / maskH).coerceIn(0f, 1f) * 0.78f).coerceIn(0f, 1f)
-        } else 1f
+        // 顶部 mask:近似 Web mask-image linear-gradient(transparent 0, #000 40px)。
+        // 用方块【底边】进入 [topY, topY+maskH] 的进度做整块淡入:
+        //   - 底边刚到 topY 时 alpha=0,继续下落 40px 内平滑升到 1 → 不会在跨越 topY 时跳变;
+        //   - 长方块底边深在区域内时会直接完整显示(顶端由 clipRect 裁掉),不会被整块藏掉。
+        // (之前用"跨 topY 前按底边、跨后按顶边"的写法,跨过 topY 瞬间 alpha 从 1 掉到 0,表现为顶部闪烁。)
+        val fadeRef = yTop + bh
+        val maskAlpha = ((fadeRef - topY) / maskH).coerceIn(0f, 1f)
         // 命中态
         val active = dist <= 0 && dist > -n.duration.toFloat()
         val scale = 1.0f

@@ -3,6 +3,7 @@ package com.musicsheet.tv.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.util.Log
 import kotlin.math.PI
@@ -33,8 +34,11 @@ class SynthEngine {
         private const val BLOCK_SAMPLES = 256
     }
 
+    private val lifecycleLock = Any()
     private var track: AudioTrack? = null
     @Volatile private var running = false
+    /** 会话代次:每次 start/stop 递增;旧 renderLoop 发现代次不匹配立即退出,避免与新会话并存。 */
+    @Volatile private var sessionGen = 0L
     private var renderThread: Thread? = null
 
     // 待播音符队列(按 startTimeSec 排序的活跃音)
@@ -47,22 +51,54 @@ class SynthEngine {
         val totalSamples: Int, val durSamples: Int,
     )
 
-    private var currentSample: Long = 0  // 已渲染样本数(渲染进度,供 renderBlock 定位)
-    private var playbackStartTimeNs: Long = 0L  // 音频时钟起点(系统墙钟)
+    @Volatile private var playbackStartTimeNs: Long = 0L  // 渲染时钟起点(系统墙钟)
+    /** AudioTrack 播放时间戳缓存(用于把可视化时钟对齐到"人耳实际听到"的音频位置)。 */
+    @Volatile private var tsGen: Long = 0L
+    @Volatile private var tsFramePosition: Long = -1L
+    @Volatile private var tsNanoTime: Long = 0L
 
     /** 启动音频输出 */
     fun start() {
-        if (running) return
-        playbackStartTimeNs = System.nanoTime()
-        currentSample = 0
-        running = true
-        // AudioTrack 可选:无 audio sink 时(MiTV 某些场景)track 可能为 null,
-        // 但时钟仍用墙钟推进,beat/动画照常走。
-        try {
+        synchronized(lifecycleLock) {
+            if (running) return
+            // 兜底:若上一轮渲染线程还没退干净,先等它退出再建新会话(避免旧线程写已释放 track)。
+            val oldThread = renderThread
+            if (oldThread != null && oldThread !== Thread.currentThread()) {
+                try { oldThread.join(500) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            renderThread = null
+            val oldTrack = track
+            track = null
+            if (oldTrack != null) {
+                try { oldTrack.stop() } catch (_: Throwable) {}
+                try { oldTrack.release() } catch (_: Throwable) {}
+            }
+            playbackStartTimeNs = System.nanoTime()
+            tsGen = 0L
+            tsFramePosition = -1L
+            tsNanoTime = 0L
+            synchronized(pending) { pending.clear(); active.clear() }
+            val newTrack = createTrack()
+            track = newTrack
+            val gen = ++sessionGen
+            running = true
+            val t = Thread({ renderLoop(gen, newTrack) }, "SynthRender")
+            t.isDaemon = true
+            renderThread = t
+            t.start()
+            Log.i(TAG, "SynthEngine started, sampleRate=$SAMPLE_RATE track=${newTrack != null}")
+        }
+    }
+
+    /** 创建并启动 AudioTrack。无 audio sink/初始化失败时返回 null(时钟仍走墙钟,静音运行)。 */
+    private fun createTrack(): AudioTrack? {
+        return try {
             val minBuf = AudioTrack.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(BLOCK_SAMPLES * 4)
-            track = AudioTrack(
+            val t = AudioTrack(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -74,32 +110,98 @@ class SynthEngine {
                     .build(),
                 minBuf, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE
             )
-            track?.play()
+            if (t.state != AudioTrack.STATE_INITIALIZED) {
+                Log.w(TAG, "AudioTrack not initialized, state=${t.state}")
+                try { t.release() } catch (_: Throwable) {}
+                return null
+            }
+            try {
+                t.play()
+            } catch (e: Exception) {
+                try { t.release() } catch (_: Throwable) {}
+                Log.w(TAG, "AudioTrack.play failed: ${e.message}")
+                return null
+            }
+            t
         } catch (e: Exception) {
             Log.w(TAG, "AudioTrack init failed, running clock-only: ${e.message}")
-            track = null
+            null
         }
-        renderThread = Thread({ renderLoop() }, "SynthRender").apply { isDaemon = true; start() }
-        Log.i(TAG, "SynthEngine started, sampleRate=$SAMPLE_RATE track=${track != null}")
     }
 
     /** 停止 */
     fun stop() {
-        running = false
-        renderThread?.join(100)
-        renderThread = null
-        track?.stop(); track?.release(); track = null
+        val t: Thread?
+        val oldTrack: AudioTrack?
+        synchronized(lifecycleLock) {
+            running = false
+            sessionGen++  // 让旧 renderLoop 立即失效
+            t = renderThread
+            renderThread = null
+            oldTrack = track
+            track = null
+        }
+        // 先等渲染线程退出,再 stop/release AudioTrack —— 修复主线程释放 track
+        // 与后台 write 竞态导致的 IllegalStateException("Unable to retrieve AudioTrack pointer for write()") 崩溃。
+        if (t != null && t !== Thread.currentThread()) {
+            try { t.join(500) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        if (oldTrack != null) {
+            try { oldTrack.stop() } catch (_: Throwable) {}
+            try { oldTrack.release() } catch (_: Throwable) {}
+        }
+        tsGen = 0L
+        tsFramePosition = -1L
+        tsNanoTime = 0L
         synchronized(pending) { pending.clear(); active.clear() }
         Log.i(TAG, "SynthEngine stopped")
     }
 
     /**
-     * 当前音频时钟(秒)。★基于系统墙钟,不依赖 [currentSample] / AudioTrack.write。
-     * 这样即使 AudioTrack 在无 audio sink 设备上 write() 阻塞,beat/动画仍按真实时间推进。
+     * 渲染时钟(秒):自本次 start() 起的墙钟时间,同时对应渲染样本位置。
+     * 用于音频调度(决定某个音渲染进 PCM 的时间点),不代表扬声器已播到这里。
      */
-    fun currentTimeSec(): Double {
+    fun renderTimeSec(): Double {
         return (System.nanoTime() - playbackStartTimeNs) / 1_000_000_000.0
     }
+
+    /**
+     * 可听时钟(秒):估算"此刻正在从扬声器出来"的音频对应渲染时间轴的位置。
+     * 用 AudioTrack 播放时间戳(帧位置+呈现时间)外推;不支持时退回播放头位置。
+     * 用途:UI 播放头 / beat 推进 —— 墙钟会比实际出声早一个 AudioTrack/HAL 延迟
+     * (MiTV 实测缓冲约 144ms),直接用墙钟会让指示器、方块明显跑在声音前面。
+     * 音乐调度仍用 [renderTimeSec];无 AudioTrack(静音时钟模式)时返回墙钟。
+     */
+    fun audibleTimeSec(): Double {
+        val wallSec = renderTimeSec()
+        val t = track ?: return wallSec
+        val nowNs = System.nanoTime()
+        val gen = sessionGen
+        if (tsGen == gen && tsNanoTime > 0L) {
+            val frames = tsFramePosition +
+                (nowNs - tsNanoTime) * SAMPLE_RATE / 1_000_000_000.0
+            val maxFrames = wallSec * SAMPLE_RATE
+            return frames.coerceIn(0.0, maxFrames) / SAMPLE_RATE
+        }
+        val head = try {
+            t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        } catch (_: Throwable) { 0L }
+        if (head > 0L) return head.toDouble() / SAMPLE_RATE
+        // 刚 start 尚未有任何播放进度:返回 0,UI 会停在起始拍直到声音真正开始。
+        // 若设备长期既无 timestamp 也无 playbackHead(>1s),则退回墙钟并扣掉缓冲延迟兜底。
+        if (wallSec > 1.0) {
+            val bufferSec = try {
+                t.bufferSizeInFrames.toDouble() / SAMPLE_RATE
+            } catch (_: Throwable) { 0.15 }
+            return (wallSec - bufferSec.coerceIn(0.05, 0.3)).coerceAtLeast(0.0)
+        }
+        return 0.0
+    }
+
+    /** @deprecated 保留旧调用兼容;渲染调度请用 renderTimeSec(),UI 请用 audibleTimeSec()。 */
+    fun currentTimeSec(): Double = renderTimeSec()
 
     /** 加入一个待播音符(相对当前音频时钟的触发时间) */
     fun noteOn(midi: Int, startSec: Double, durSec: Double) {
@@ -119,26 +221,79 @@ class SynthEngine {
         }
     }
 
-    private fun renderLoop() {
+    /**
+     * 渲染循环(每会话一个线程;gen 不匹配或 running=false 立即退出)。
+     * 用 WRITE_NON_BLOCKING 分块写入,避免 stop() 时卡被阻塞的 write 卡住释放时序:
+     *  - write 忙等时每 1ms 检查 running/gen,能毫秒级退出;
+     *  - stop() 先 join 线程再 release track,杜绝 use-after-release 崩溃。
+     */
+    private fun renderLoop(gen: Long, localTrack: AudioTrack?) {
         val buf = ShortArray(BLOCK_SAMPLES)
-        while (running) {
-            // 渲染位置同步到墙钟:即使 write() 阻塞,currentSample 仍按真实时间推进,
-            // 保证下次 renderBlock 的 nowSec 准确(音符触发不滞后)。
-            val targetSample = ((System.nanoTime() - playbackStartTimeNs) / 1_000_000_000.0 * SAMPLE_RATE).toLong()
-            // 若落后多块则追赶(最多渲染到当前时钟位置,避免一次性补几十块卡死)
-            while (currentSample + BLOCK_SAMPLES <= targetSample) {
-                renderBlock(buf)
-                track?.write(buf, 0, BLOCK_SAMPLES, AudioTrack.WRITE_BLOCKING)
-                currentSample += BLOCK_SAMPLES
+        val ts = AudioTimestamp()
+        var rendered = 0L
+        var lastClockPoll = 0L
+        try {
+            while (running && gen == sessionGen) {
+                val nowNs = System.nanoTime()
+                if (localTrack != null && nowNs - lastClockPoll >= 100_000_000L) {
+                    lastClockPoll = nowNs
+                    pollClock(localTrack, ts, gen)
+                }
+                val targetSample = ((nowNs - playbackStartTimeNs) / 1_000_000_000.0 * SAMPLE_RATE).toLong()
+                while (rendered + BLOCK_SAMPLES <= targetSample && running && gen == sessionGen) {
+                    renderBlock(buf, rendered)
+                    if (localTrack != null) {
+                        if (!writeBlock(localTrack, buf, gen)) return
+                    }
+                    rendered += BLOCK_SAMPLES
+                }
+                try { Thread.sleep(2) } catch (_: InterruptedException) { break }
             }
-            // 短睡避免空转(track==null 或已追上时)
-            try { Thread.sleep(2) } catch (_: InterruptedException) { break }
+        } catch (t: Throwable) {
+            Log.w(TAG, "renderLoop exit: ${t.message}")
         }
     }
 
-    private fun renderBlock(buf: ShortArray) {
+    /** 读取 AudioTrack 播放时间戳(约每 100ms 一次);失败则留给 playbackHeadPosition 兜底。 */
+    private fun pollClock(localTrack: AudioTrack, ts: AudioTimestamp, gen: Long) {
+        try {
+            val ok = localTrack.getTimestamp(ts)
+            if (ok && ts.nanoTime > 0L && ts.framePosition >= 0L && running && gen == sessionGen) {
+                tsFramePosition = ts.framePosition
+                tsNanoTime = ts.nanoTime
+                tsGen = gen
+            }
+        } catch (_: Throwable) { /* 不支持则由 playbackHeadPosition 兜底 */ }
+    }
+
+    /** 非阻塞写入整个 block;返回 false 表示会话失效/写出错,调用方结束渲染线程。 */
+    private fun writeBlock(localTrack: AudioTrack, buf: ShortArray, gen: Long): Boolean {
+        var offset = 0
+        while (offset < BLOCK_SAMPLES) {
+            if (!running || gen != sessionGen) return false
+            val n = try {
+                localTrack.write(buf, offset, BLOCK_SAMPLES - offset, AudioTrack.WRITE_NON_BLOCKING)
+            } catch (t: Throwable) {
+                Log.w(TAG, "AudioTrack write failed: ${t.message}")
+                return false
+            }
+            if (n < 0) {
+                Log.w(TAG, "AudioTrack write error code=$n")
+                return false
+            }
+            if (n == 0) {
+                // 设备缓冲满:等 1ms 让播放线程消费,同时保持对 stop/会话切换的快速响应。
+                try { Thread.sleep(1) } catch (_: InterruptedException) { return false }
+                continue
+            }
+            offset += n
+        }
+        return true
+    }
+
+    private fun renderBlock(buf: ShortArray, startSample: Long) {
         // 先把到时间的 pending 转成 active
-        val nowSec = currentSample.toDouble() / SAMPLE_RATE
+        val nowSec = startSample.toDouble() / SAMPLE_RATE
         synchronized(pending) {
             val iter = pending.iterator()
             while (iter.hasNext()) {
@@ -149,15 +304,15 @@ class SynthEngine {
                     val totalSec = p.durSec + release + 0.02
                     val totalSamples = (totalSec * SAMPLE_RATE).toInt()
                     val durSamples = (p.durSec * SAMPLE_RATE).toInt()
-                    val startSample = (p.startTimeSec * SAMPLE_RATE).toLong()
-                    active.add(ActiveTone(p.midi, freq, startSample, totalSamples, durSamples))
+                    val noteStartSample = (p.startTimeSec * SAMPLE_RATE).toLong()
+                    active.add(ActiveTone(p.midi, freq, noteStartSample, totalSamples, durSamples))
                     iter.remove()
                 }
             }
         }
         // 渲染这个 block 的每个样本
         for (i in 0 until BLOCK_SAMPLES) {
-            val sampleIdx = currentSample + i
+            val sampleIdx = startSample + i
             var sum = 0.0
             synchronized(pending) {
                 val ait = active.iterator()

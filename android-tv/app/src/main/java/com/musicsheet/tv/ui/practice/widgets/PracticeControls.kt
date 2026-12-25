@@ -13,6 +13,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.Arrangement
@@ -102,14 +104,18 @@ private fun Modifier.tvFocusable(
 ): Modifier {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
-        if (focused) 1.08f else 1f,
+        if (focused) 1.12f else 1f,
         tween(140), label = "tvFocusScale",
     )
     val shape = RoundedCornerShape(cornerDp.dp)
     return this
         .graphicsLayer { scaleX = scale; scaleY = scale }
         .then(
-            if (focused) Modifier.border(2.dp, com.musicsheet.tv.ui.theme.Accent, shape)
+            if (focused) Modifier
+                // 对齐播放头焦点态:accent 蓝描边 + 白色内描边 + 淡蓝底,远距离也能看清当前焦点
+                .background(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.14f), shape)
+                .border(3.dp, com.musicsheet.tv.ui.theme.Accent, shape)
+                .border(1.dp, Color.White, shape)
             else Modifier
         )
         .onFocusChanged { focused = it.isFocused }
@@ -163,6 +169,9 @@ fun PracticeControls(
     onSetWhiteW: (Float) -> Unit,
     /** 【P0-4】调基础 BPM(40..240)。Web 的 baseBpm 每曲持久化,TV 端用设置浮层分档+步进提供入口。 */
     onSetBaseBpm: (Int) -> Unit = {},
+    /** 进入练琴页时的初始焦点目标(播放按钮)。 */
+    playFocusRequester: FocusRequester? = null,
+    onPlayFocusChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -231,6 +240,8 @@ fun PracticeControls(
         PlayPauseButton(
             isPlaying = playState == PlayState.PLAYING,
             onClick = onTogglePlay,
+            focusRequester = playFocusRequester,
+            onFocusChanged = onPlayFocusChanged,
         )
 
         // AB 循环(激活只文字变色 + 左圆点常亮,对齐 .pr-ab-btn)
@@ -545,7 +556,12 @@ private fun MetroButton(on: Boolean, pulse: Boolean, onClick: () -> Unit) {
 
 /** 播放/暂停按钮:40×40 圆形深色 action(对齐 .pr-play),播放时光环 */
 @Composable
-private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
+private fun PlayPauseButton(
+    isPlaying: Boolean,
+    onClick: () -> Unit,
+    focusRequester: FocusRequester? = null,
+    onFocusChanged: (Boolean) -> Unit = {},
+) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) 1.12f else 1f, tween(140), label = "playFocusScale")
     Box(
@@ -555,19 +571,24 @@ private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
             .clip(CircleShape)
             .background(com.musicsheet.tv.ui.theme.ActionDark)
             .border(
-                width = if (focused) 3.dp else if (isPlaying) 4.dp else 1.dp,
-                color = when {
-                    focused -> Color.White
-                    isPlaying -> com.musicsheet.tv.ui.theme.AccentRing
-                    else -> com.musicsheet.tv.ui.theme.ActionDark
-                },
+                width = if (isPlaying) 4.dp else 1.dp,
+                color = if (isPlaying) com.musicsheet.tv.ui.theme.AccentRing
+                else com.musicsheet.tv.ui.theme.ActionDark,
                 shape = CircleShape,
             )
+            .then(
+                if (focused) Modifier
+                    // 与 tvFocusable / 播放头焦点统一样式:accent 蓝描边 + 白色内描边
+                    .border(3.dp, com.musicsheet.tv.ui.theme.Accent, CircleShape)
+                    .border(1.dp, Color.White, CircleShape)
+                else Modifier
+            )
             .drawBehind {
-                if (focused) drawCircle(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.34f), radius = size.minDimension * 0.68f)
+                if (focused) drawCircle(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.32f), radius = size.minDimension * 0.7f)
             }
             .clickable(onClick = onClick)
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { focused = it.isFocused; onFocusChanged(it.isFocused) }
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .focusable(),
         contentAlignment = Alignment.Center,
     ) {

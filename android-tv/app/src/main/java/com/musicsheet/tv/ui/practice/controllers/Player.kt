@@ -36,7 +36,8 @@ class Player(private val synth: SynthEngine) {
 
     private var bpm: Double = 100.0
     private var startBeat: Double = 0.0
-    private var originSynthTime: Double = 0.0  // beat=0 对应的 synth 时钟
+    /** beat=0 对应的 synth 渲染时间轴位置(与 audibleTimeSec 同为"渲染样本时间"口径)。 */
+    private var originSynthTime: Double = 0.0
     private var state: PlayerState = PlayerState.STOPPED
 
     /** 每帧回调(beat 当前位置) */
@@ -64,11 +65,11 @@ class Player(private val synth: SynthEngine) {
     fun getTotalBeats() = totalBeats
     fun getStartBeat() = startBeat
 
-    /** 当前 beat(音频时钟驱动) */
+    /** 当前 beat(可听音频时钟驱动:对齐扬声器实际出声,而非墙钟渲染时间) */
     fun getCurrentBeat(): Double {
         if (state != PlayerState.PLAYING) return startBeat
         val secPerBeat = 60.0 / bpm
-        val elapsed = synth.currentTimeSec() - originSynthTime
+        val elapsed = synth.audibleTimeSec() - originSynthTime
         // ★ Math.max 防 look-ahead 期间 UI 倒退
         return max(startBeat, elapsed / secPerBeat)
     }
@@ -81,8 +82,10 @@ class Player(private val synth: SynthEngine) {
         synth.start()
         startBeat = max(0.0, min(requestedBeat, totalBeats))
         val secPerBeat = 60.0 / bpm
+        // 音频调度用渲染时钟(墙钟/PCM 样本时间);UI 的 getCurrentBeat 用 audibleTimeSec()。
         // 60ms look-ahead 缓冲
-        val startSynthTime = synth.currentTimeSec() + 0.06
+        val scheduleNow = synth.renderTimeSec()
+        val startSynthTime = scheduleNow + 0.06
         originSynthTime = startSynthTime - startBeat * secPerBeat
 
         // 调度所有"在 beat 之后才结束"的音
@@ -97,7 +100,7 @@ class Player(private val synth: SynthEngine) {
             val noteStartSec = (audibleStartBeat - startBeat) * secPerBeat
             val noteDurSec = (audibleEndBeat - audibleStartBeat) * secPerBeat
             if (noteDurSec > 0.01) {
-                synth.noteOn(n.midi, startSynthTime - synth.currentTimeSec() + noteStartSec, noteDurSec)
+                synth.noteOn(n.midi, startSynthTime - scheduleNow + noteStartSec, noteDurSec)
             }
         }
         state = PlayerState.PLAYING

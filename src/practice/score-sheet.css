@@ -109,6 +109,8 @@
 /* ── 播放头(竖条盖当前音符,参考编辑器 pb-playhead)───────── */
 .ss-playhead {
   position: absolute;
+  left: 0;                  /* 横向位移由 JS 用 transform 驱动(合成层,可过渡) */
+  will-change: transform;
   background: rgba(79, 120, 201, .13);
   border: 1.5px solid var(--practice-brand, #4f78c9);
   border-radius: 7px;
@@ -117,8 +119,8 @@
   pointer-events: none;
   z-index: 3;
   box-sizing: border-box;
-  /* transition 由 JS 动态设(setPlayheadLeft):同行 onset 间 left 0.15s 平滑;
-   * 换行时 transition:none 全瞬移(避免横向回退 + 纵向平移滑动)。 */
+  /* 位置由 JS 每帧按 beat 插值后写 transform(不用 CSS transition:过渡启动会晚一帧);
+   * 换行/seek/暂停直接瞬时落位。 */
 }
 
 /* ── AB 循环边界标记(A/B 圆点)──────────────────────────────

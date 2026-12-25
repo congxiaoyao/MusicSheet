@@ -61,6 +61,12 @@ export interface ScoreSheetHandle {
   el: HTMLElement;
   /** 播放驱动:算当前行→滚动;算当前音→符头高亮。由 controller 在 onTick 里调。 */
   onTick(beat: number): void;
+  /** 当前有效速度(BPM = baseBpm × speed):播放头提前量按它换算成拍。 */
+  setBpm(bpm: number): void;
+  /** 播放状态:仅 playing 时启用播放头提前量;暂停态即时落位。 */
+  setPlaying(playing: boolean): void;
+  /** 播放位置跳变(seek / AB 循环 / 换速重排)时调用:下一帧瞬时落位,不做过渡。 */
+  resetPlayhead(): void;
   /** 切换三档(staff/jianpu/both)。切换后重新布局。 */
   setMode(mode: ScoreMode): void;
   /** 切换密度预设(loose/normal/compact)。切换后重新切行布局。 */
@@ -744,6 +750,12 @@ interface ScoreRender {
   systems: SystemGeom[];
 }
 
+/** 播放头查找用的行内 onset(行内局部 beat + 音符头 x)。 */
+interface PlayheadOnset {
+  start: number;
+  x: number;
+}
+
 /** 单行在整曲 SVG 内的几何(绝对 y 范围 + 行内小节→beat 映射),供 onTick 滚动/高亮换算。 */
 interface SystemGeom {
   /** 该行 system 在整曲 SVG 内的 y 起点(堆叠后) */
@@ -767,6 +779,35 @@ interface SystemGeom {
   /** 该行覆盖的整曲绝对 beat 范围 [beatStart, beatEnd)(= startMeasure×bpb .. +count×bpb) */
   beatStart: number;
   beatEnd: number;
+  /** 行内播放头 onset 表(合并 treble/bass、按时间排序、同拍去重),避免每帧重算 noteStartBeats。 */
+  onsets: PlayheadOnset[];
+}
+
+/** 预计算一行内的播放头 onset:合并 treble/bass 两组,按 startBeat 排序,同拍去重。
+ *  同拍时后写覆盖(bass 排在 treble 后,对应旧实现 bass 同拍优先;x 实际相同)。 */
+function computePlayheadOnsets(
+  treblePiece: Piece, trebleLayout: Layout,
+  bassPiece: Piece, bassLayout: Layout,
+): PlayheadOnset[] {
+  const all: PlayheadOnset[] = [];
+  const tStarts = noteStartBeats(treblePiece);
+  for (let i = 0; i < tStarts.length && i < trebleLayout.noteX.length; i++) {
+    all.push({ start: tStarts[i], x: trebleLayout.noteX[i] });
+  }
+  const bStarts = noteStartBeats(bassPiece);
+  for (let i = 0; i < bStarts.length && i < bassLayout.noteX.length; i++) {
+    all.push({ start: bStarts[i], x: bassLayout.noteX[i] });
+  }
+  all.sort((a, b) => a.start - b.start);
+  const out: PlayheadOnset[] = [];
+  for (const o of all) {
+    if (out.length > 0 && Math.abs(o.start - out[out.length - 1].start) <= BEAT_EPS) {
+      out[out.length - 1] = o;
+    } else {
+      out.push(o);
+    }
+  }
+  return out;
 }
 
 /** 渲染整个乐谱为多行 SVG(三档 mode + 密度 preset)。各 system 用 translate 垂直堆叠。 */
@@ -807,6 +848,7 @@ export function renderScore(score: Score, width: number, mode: ScoreMode, preset
       bassPiece: r.bassPiece,
       beatStart: plan.startMeasure * bpb,
       beatEnd: (plan.startMeasure + plan.count) * bpb,
+      onsets: computePlayheadOnsets(r.treblePiece, r.trebleLayout, r.bassPiece, r.bassLayout),
     });
     cumY += r.height + SYSTEM_GAP;
   }
@@ -857,7 +899,17 @@ export function buildScoreSheet(
   let lastHiTreble = new Set<number>();
   let lastHiBass = new Set<number>();
   let lastSysIdx = -1;
-  let lastPhSys = -1;   // 播放头上次所在 system(同行 onset 间用 transition,换行瞬移)
+  let lastPhSys = -1;   // 播放头上次所在 system(换行/首次时瞬时落位)
+  /** 播放头提前量(ms):离下一音进入最后此段时间时开始滑向下一音,到 onset 正好到位。
+   *  位置由 JS 按 beat 逐帧插值(不用 CSS transition,避免过渡启动晚一帧 + 时长难对齐)。 */
+  const PLAYHEAD_LEAD_MS = 100;
+  let bpm = 100;
+  let playing = false;
+  let playheadSnap = true;        // 下一次更新瞬时落位(开始/seek/重渲染/换行)
+  let lastPhLeftPx: number | null = null;    // 上一次写入的屏幕 x
+  /** 上一帧的行内 beat:用于识别 Player 60ms 前瞻窗口内 beat 被 clamp 冻结的帧。
+   *  冻结期间不能启动提前过渡(否则实际音还没到,过渡会提前跑完)。 */
+  let lastPhBeatInLine: number | null = null;
   // AB 选区缓存(setAbRange 设;render 后需重应用,因 innerHTML 重建丢失 .active + 标记)。
   let abSelection: { startMeasure: number; endMeasure: number } | null = null;
 
@@ -980,7 +1032,11 @@ export function buildScoreSheet(
     lastHiTreble = new Set();
     lastHiBass = new Set();
     lastSysIdx = -1;
-    lastPhSys = -1;   // 重渲染后播放头行归属失效,下次设 left 默认瞬移
+    lastPhSys = -1;   // 重渲染后播放头行归属失效,下次设 transform 默认瞬移
+    playheadSnap = true;
+    lastPhLeftPx = null;
+    lastPhBeatInLine = null;
+    playheadEl.style.transition = 'none';
     // 重渲染重建了 ss-ab-dim rect(无 .active)+ 清了标记层 → 重应用当前选区。
     applyAbVisual();
   };
@@ -1140,29 +1196,16 @@ export function buildScoreSheet(
    *  低音谱表底线(实际音乐范围,不含加线留白)。
    *
    *  模型:把 treble+bass 合并成一条按 startBeat 排序的统一时间线(等价于把两只手
-   *  合并到一张谱子)。播放头始终站在"最近一个已开始的 onset"的位置:
-   *    - 每个 onset(含 bass 长音如 G3)在它开始的瞬间都被站到 → 不飞越;
-   *    - onset 按 startBeat 递增,同小节内 noteX 也递增 → 不回退;
-   *    - 没有"选哪只手"的歧义 → 不跳过。
-   *  这与编辑页"跟随音符"思路一致;编辑页等宽布局下两组同 beat 的音同 x,隐含选 treble
-   *  即可;密度布局下两组同 beat 仍同 x(applyDensityBars 共用 barWidths + 同 offset),
-   *  故合并 onset 后跟随最近 onset 自然正确。
-   *  符头高亮(updateHighlight)独立指示"当前哪些音在响"(含持续中的长音)。
-   *
-   *  横向平滑:用 rAF 在"当前位置→目标位置"间插值(目标>当前才插值,往前平滑滑动);
-   *  目标≤当前(换行跳到新行首)瞬移不插值,避免回退假象。纵向用 CSS transition。
-   *  全部用纯几何 + svgRect 缩放换算。 */
-  /** 设播放头 left。合并 onset 模型下 left 只在 onset 切换时变(离散跳跃),需 CSS transition
-   *  平滑过渡。同行内 onset 切换总是往前的(noteX 递增),transition 不回退;
-   *  换行(sysIdx 变)跳到新行首,top/height/left 全变,此时禁用所有 transition 瞬移,
-   *  避免横向回退假象 + 纵向平移滑动(用户反馈"换行纵向平移动画奇怪")。
-   *  transition 时长 ~150ms:覆盖典型 onset 间隔(16分@120bpm=125ms),又不拖沓。 */
-  const setPlayheadLeft = (target: number, sysIdx: number) => {
-    const sameLine = sysIdx === lastPhSys;
-    playheadEl.style.transition = sameLine ? 'left 0.15s linear' : 'none';
-    playheadEl.style.left = target.toFixed(1) + 'px';
-    lastPhSys = sysIdx;
-  };
+   *  合并到一张谱子),每行用预计算好的 onset 表(render 时算一次,避免每帧重算)。
+   *  播放头站在"最近一个已开始的 onset"的位置;播放中额外向前看 PLAYHEAD_LEAD_MS:
+   *    - 在离下一 onset 的最后 min(提前量, 本段间隔) 时间内,按 beat 线性插值滑向下一音,
+   *      到 onset 那一刻正好落在新音符上 —— 不再让 150ms 过渡整体叠在声音后面;
+   *    - 长音在最后 100ms 才开始往下一音滑,不会过早抢拍;
+   *    - 快音(间隔 < 提前量)整段按实际间隔线性走,持续贴合。
+   *  位置由 JS 逐帧直接算(不用 CSS transition:transition 启动本身会晚一帧且时长难对齐);
+   *  只对"指示器"提前;符头高亮、行滚动、渐变仍按当前 beat,不会被带快。
+   *  换行/seek/暂停/重渲染瞬时落位(snap),避免横向回退假象与跨行滑动。
+   *  横向用 transform(合成层),不再改 left 触发布局;纵向直接设 top/height。 */
   const updatePlayhead = (sysIdx: number, beatInLine: number) => {
     if (!renderCache) return;
     const sys = renderCache.systems[sysIdx];
@@ -1175,26 +1218,33 @@ export function buildScoreSheet(
     const svgLeftInSheet = svgRect.left - sheetRect.left;
     const svgTopInSheet = svgRect.top - sheetRect.top;
     const tLay = sys.trebleLayout;
-    const bLay = sys.bassLayout;
-    // 合并 onset:遍历两组所有音符的 startBeat,找"最近一个 ≤ beatInLine"的 onset。
-    // 同一 startBeat 可能有多个音(treble+bass 同起),它们 noteX 相同(共用 barWidths+offset),
-    // 取任一即可;这里取该 beat 上 x 最大的(更靠右的 onset 优先,视觉上跟随"最新出现"的音)。
-    const tStarts = noteStartBeats(sys.treblePiece);
-    const bStarts = noteStartBeats(sys.bassPiece);
-    let bestX0 = -1, bestStart = -Infinity;
-    for (let i = 0; i < tStarts.length; i++) {
-      if (tStarts[i] <= beatInLine + BEAT_EPS && tStarts[i] > bestStart) {
-        bestStart = tStarts[i]; bestX0 = tLay.noteX[i];
+    const onsets = sys.onsets;
+    // 当前锚点:最后一个 start ≤ beatInLine 的 onset;无(行首拍 0 前)退到内容左端。
+    let curIdx = -1;
+    for (let i = 0; i < onsets.length; i++) {
+      if (onsets[i].start <= beatInLine + BEAT_EPS) curIdx = i;
+      else break;
+    }
+    const anchorX = curIdx >= 0 ? onsets[curIdx].x : tLay.contentLeft;
+    // 换行 / 显式 reset / 非播放态:先瞬时落到锚点,这一帧不向前看(否则换行第一帧
+    // 在快音段落会直接 snap 到第二个音;下一帧再正常按时间插值)。
+    const snapNow = playheadSnap || sysIdx !== lastPhSys || !playing;
+    const beatAdvanced = lastPhBeatInLine == null || beatInLine > lastPhBeatInLine + 1e-5;
+    let x0 = anchorX;
+    if (playing && !snapNow && beatAdvanced && curIdx >= 0) {
+      const nextOnset = onsets[curIdx + 1];
+      if (nextOnset) {
+        const msPerBeat = 60000 / Math.max(1, bpm);
+        const gapMs = (nextOnset.start - onsets[curIdx].start) * msPerBeat;
+        const msToNext = (nextOnset.start - beatInLine) * msPerBeat;
+        // 离下一 onset 最后 min(提前量, 本段间隔) 时间内线性滑向下一音;到 onset 正好到位。
+        const windowMs = Math.min(PLAYHEAD_LEAD_MS, Math.max(1, gapMs));
+        if (msToNext > 0 && msToNext <= windowMs) {
+          const progress = Math.min(1, Math.max(0, (windowMs - msToNext) / windowMs));
+          x0 = anchorX + (nextOnset.x - anchorX) * progress;
+        }
       }
     }
-    for (let i = 0; i < bStarts.length; i++) {
-      // 同 startBeat 的 bass 音与 treble 同 x;若 bass 的 start 更晚(更新 onset),优先取 bass。
-      if (bStarts[i] <= beatInLine + BEAT_EPS && bStarts[i] >= bestStart - BEAT_EPS) {
-        bestStart = bStarts[i]; bestX0 = bLay.noteX[i];
-      }
-    }
-    // 无 onset(行首拍0前/异常):退到内容左端。
-    const x0 = bestX0 >= 0 ? bestX0 : tLay.contentLeft;
     // 横向:符头宽(盖住符头 2×noteHeadHalf)→ 像素,加 SVG 在 sheet 内的左偏移。
     const wPx = tLay.noteHeadHalf * 2 * scale;
     const leftPx = svgLeftInSheet + (x0 - renderCache.viewBoxX) * scale - wPx / 2;
@@ -1205,8 +1255,14 @@ export function buildScoreSheet(
     playheadEl.style.width = wPx.toFixed(1) + 'px';
     playheadEl.style.top = topPx.toFixed(1) + 'px';
     playheadEl.style.height = heightPx.toFixed(1) + 'px';
-    // 横向:同行 onset 间用 CSS transition 平滑,换行瞬移。
-    setPlayheadLeft(leftPx, sysIdx);
+
+    if (lastPhLeftPx == null || Math.abs(leftPx - lastPhLeftPx) > 0.05) {
+      playheadEl.style.transform = `translate3d(${leftPx.toFixed(1)}px, 0, 0)`;
+      lastPhLeftPx = leftPx;
+    }
+    lastPhSys = sysIdx;
+    lastPhBeatInLine = beatInLine;
+    playheadSnap = false;
   };
 
   /** 通知 onLineLayout:当前行底部 y(相对 el,固定坐标系——不随滚动变化)。
@@ -1284,6 +1340,18 @@ export function buildScoreSheet(
         lastHiTreble = hiTreble;
         lastHiBass = hiBass;
       }
+    },
+    setBpm(v: number) {
+      if (Number.isFinite(v) && v > 0) bpm = v;
+    },
+    setPlaying(p: boolean) {
+      playing = p;
+    },
+    resetPlayhead() {
+      playheadSnap = true;
+      lastPhSys = -1;
+      lastPhLeftPx = null;
+      lastPhBeatInLine = null;
     },
     setMode(m: ScoreMode) {
       if (m === mode) return;

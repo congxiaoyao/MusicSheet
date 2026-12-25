@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,6 +58,9 @@ data class SysOnsets(
     val bassStarts: DoubleArray,
     val bassNoteX: DoubleArray,
     val beatStart: Double,  // 系统起始 beat(局部 beat 偏移用)
+    /** 合并 treble+bass、按开始时间排序并同拍去重(局部 beat),播放头逐帧插值用。 */
+    val mergedStarts: DoubleArray = DoubleArray(0),
+    val mergedX: DoubleArray = DoubleArray(0),
 )
 
 data class ScoreSheetLayout(
@@ -84,6 +87,12 @@ fun ScoreSheet(
     mode: ScoreMode = ScoreMode.STAFF,
     sheetLayout: ScoreSheetLayout? = null,
     currentBeat: Float = 0f,
+    /** 当前有效速度(BPM = baseBpm × speed):播放头提前量按它换算成拍。 */
+    bpm: Float = 100f,
+    /** 是否播放中:仅播放时启用播放头提前量;暂停/停止即时落位。 */
+    isPlaying: Boolean = false,
+    /** 遥控器焦点是否在播放头上(绘制高亮焦点框)。 */
+    playheadFocused: Boolean = false,
     seekMode: Boolean = false,
     cursorMeasure: Int = 0,
     abSelection: com.musicsheet.tv.ui.practice.AbSelection? = null,
@@ -143,47 +152,57 @@ fun ScoreSheet(
         //   替代几百个 drawText/drawRect。alpha 按行级卡拉OK渐隐(当前1.0/过去0.48/未来0.28)独立设。
         //   实测:Drawing 23.0ms → 12.6ms(谱面)、再叠加键盘 → 7.7ms(详见 docs/perf-baseline.md)。
 
-        // 播放头目标:用预计算 onsets 查表(不重算 noteStartBeats)
+        // 播放头目标:用预计算 merged onsets 查表(不重算 noteStartBeats),位置每帧直接由 beat 插值。
         val phBeat = currentBeat.toDouble()
+        val msPerBeat = 60000.0 / bpm.coerceAtLeast(1f)
+        // 上一帧 beat(由 SideEffect 更新):识别 seek/AB 跳变与 60ms 前瞻窗口内的冻结帧。
+        val prevBeatRaw = targetPlayhead.lastBeat
+        val prevBeat = prevBeatRaw.toDouble()
+        val beatJumped = !prevBeatRaw.isNaN() &&
+            (phBeat < prevBeat - 0.05 || phBeat - prevBeat > 0.5)
+        val beatAdvanced = prevBeatRaw.isNaN() || phBeat > prevBeat + 1e-4
+        SideEffect { targetPlayhead.lastBeat = phBeat.toFloat() }
         val endPad = (layout.systems.firstOrNull()?.trebleLayout?.staffSpace?.toFloat() ?: 11.5f) * 0.95f
-        var newTargetPx = targetPlayhead.x.value
+        var newTargetPx = 0f
         var newHasTarget = false
         var newSysIdx = -1
         var newTopY = 0f; var newBotY = 0f; var newW = 0f
-        if (phBeat > 0 && layout.systems.isNotEmpty()) {
+        if (phBeat >= 0.0 && layout.systems.isNotEmpty()) {
             newSysIdx = layout.systems.indexOfFirst { phBeat >= it.beatStart && phBeat < it.beatEnd }
             if (newSysIdx >= 0 && newSysIdx < layout.onsets.size) {
                 val sys = layout.systems[newSysIdx]
                 val on = layout.onsets[newSysIdx]
                 val beatInSys = phBeat - sys.beatStart
                 val eps = com.musicsheet.tv.core.model.BEAT_EPS
-                var bestX0 = -1.0; var bestStart = Double.NEGATIVE_INFINITY
-                for (k in on.trebleStarts.indices) {
-                    if (on.trebleStarts[k] <= beatInSys + eps && on.trebleStarts[k] > bestStart && k < on.trebleNoteX.size) {
-                        bestStart = on.trebleStarts[k]; bestX0 = on.trebleNoteX[k]
-                    }
+                // 当前锚点:最后一个 ≤ beatInSys 的 onset(合并表已按时间排序、同拍去重)。
+                var cur = -1
+                for (k in on.mergedStarts.indices) {
+                    if (on.mergedStarts[k] <= beatInSys + eps) cur = k else break
                 }
-                for (k in on.bassStarts.indices) {
-                    if (on.bassStarts[k] <= beatInSys + eps && on.bassStarts[k] >= bestStart - eps && k < on.bassNoteX.size) {
-                        bestStart = on.bassStarts[k]; bestX0 = on.bassNoteX[k]
+                if (cur >= 0 && cur < on.mergedX.size) {
+                    val anchorStart = on.mergedStarts[cur]
+                    val anchorX = on.mergedX[cur]
+                    var x0 = anchorX
+                    val next = cur + 1
+                    // 播放中:离下一 onset 最后 min(提前量, 本段间隔) 时间内按 beat 线性滑向下一音,
+                    // 到 onset 那一刻正好落到新音符上。暂停/seek 跳变/冻结帧直接落锚点。
+                    if (isPlaying && !beatJumped && beatAdvanced && next < on.mergedStarts.size) {
+                        val nextStart = on.mergedStarts[next]
+                        val nextX = on.mergedX[next]
+                        val gapMs = (nextStart - anchorStart) * msPerBeat
+                        val msToNext = (nextStart - beatInSys) * msPerBeat
+                        val windowMs = minOf(PLAYHEAD_LEAD_MS, maxOf(1.0, gapMs))
+                        if (msToNext > 0 && msToNext <= windowMs) {
+                            val progress = ((windowMs - msToNext) / windowMs).coerceIn(0.0, 1.0)
+                            x0 = anchorX + (nextX - anchorX) * progress
+                        }
                     }
-                }
-                if (bestX0 >= 0) {
                     newHasTarget = true
-                    newTargetPx = (bestX0 * phScale).toFloat()
+                    newTargetPx = (x0 * phScale).toFloat()
                     newTopY = ((sys.yTop + sys.trebleLayout.staffTop) * phScale - endPad).toFloat()
                     newBotY = ((sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom) * phScale + endPad).toFloat()
                     newW = (sys.trebleLayout.noteHeadHalf * 2 * phScale).toFloat()
                 }
-            }
-        }
-        LaunchedEffect(newTargetPx, newHasTarget, newSysIdx, layout) {
-            if (!newHasTarget) return@LaunchedEffect
-            if (newSysIdx != targetPlayhead.lastSys) {
-                targetPlayhead.x.snapTo(newTargetPx); targetPlayhead.lastSys = newSysIdx
-            } else {
-                targetPlayhead.x.animateTo(newTargetPx,
-                    androidx.compose.animation.core.tween(150, easing = androidx.compose.animation.core.LinearEasing))
             }
         }
 
@@ -228,7 +247,7 @@ fun ScoreSheet(
             }
             // 4. 播放头 + 高亮
             if (newHasTarget && newW > 0) {
-                val px = targetPlayhead.x.value + bracePadPx
+                val px = newTargetPx + bracePadPx
                 val left = px - newW / 2f
                 val h = newBotY - newTopY
                 val cr = androidx.compose.ui.geometry.CornerRadius(7f * scale, 7f * scale)
@@ -242,6 +261,26 @@ fun ScoreSheet(
                 drawRoundRect(com.musicsheet.tv.ui.theme.PlayheadBorder,
                     androidx.compose.ui.geometry.Offset(left, newTopY), androidx.compose.ui.geometry.Size(newW, h), cr,
                     style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f))
+                if (playheadFocused) {
+                    // 焦点态:accent 外发光 + 白描边,让遥控器焦点落在播放头时一眼可见
+                    val focusCr = androidx.compose.ui.geometry.CornerRadius(9f, 9f)
+                    drawRoundRect(
+                        com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.32f),
+                        androidx.compose.ui.geometry.Offset(left - 7f, newTopY - 7f),
+                        androidx.compose.ui.geometry.Size(newW + 14f, h + 14f), focusCr,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 6f))
+                    drawRoundRect(
+                        com.musicsheet.tv.ui.theme.Accent,
+                        androidx.compose.ui.geometry.Offset(left - 4f, newTopY - 4f),
+                        androidx.compose.ui.geometry.Size(newW + 8f, h + 8f), focusCr,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5f))
+                    drawRoundRect(
+                        Color.White,
+                        androidx.compose.ui.geometry.Offset(left - 1.5f, newTopY - 1.5f),
+                        androidx.compose.ui.geometry.Size(newW + 3f, h + 3f),
+                        androidx.compose.ui.geometry.CornerRadius(8.5f, 8.5f),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f))
+                }
                 if (newSysIdx >= 0) {
                     val sys = layout.systems[newSysIdx]
                     val beatInSys = phBeat - sys.beatStart
@@ -526,11 +565,14 @@ private fun drawStaffOpsToCanvas(
     }
 }
 
-/** 播放头横向插值状态(Animatable 在 remember 中存活,横向 150ms 线性平滑;换行瞬移) */
+/** 播放头逐帧状态:记录上一帧 beat(识别 seek/AB 跳变与前瞻冻结帧);
+ *  横向位置直接按 beat 插值(对齐 Web updatePlayhead,不用 Animatable 避免启动延迟)。 */
 class PlayheadState {
-    val x = androidx.compose.animation.core.Animatable(0f)
-    var lastSys: Int = -1  // 上一次播放头所在系统,用于换行 snap 判断(对齐 Web lastPhSys)
+    var lastBeat: Float = Float.NaN
 }
+
+/** 播放头提前量(ms):离下一 onset 最后 min(此值,本段间隔) 时间内线性滑向下一音。 */
+private const val PLAYHEAD_LEAD_MS = 100.0
 
 /** 预计算谱表布局(所有系统的几何 + DrawOps) */
 fun computeSheetLayout(score: Score, lineWidth: Double): ScoreSheetLayout {
@@ -558,13 +600,34 @@ fun computeSheetLayout(score: Score, lineWidth: Double): ScoreSheetLayout {
     // 贯穿系统竖线:每系统一组,跨 treble 五线第一线 → bass 五线第五线(对齐 Web systemLines :657-707)
     val systemLineOps = systems.mapIndexed { idx, sys -> renderSystemLinesOp(sys, idx, systems.size) }
     // 预计算 onset 查找表(避免每帧重算 noteStartBeats + 遍历)
+    val eps = com.musicsheet.tv.core.model.BEAT_EPS
     val onsets = systems.map { sys ->
+        val ts = com.musicsheet.tv.core.model.noteStartBeats(sys.treblePiece).toDoubleArray()
+        val tx = sys.trebleLayout.noteX.toDoubleArray()
+        val bs = com.musicsheet.tv.core.model.noteStartBeats(sys.bassPiece).toDoubleArray()
+        val bx = sys.bassLayout.noteX.toDoubleArray()
+        // 合并两组 onset:按时间排序,同拍去重(bass 后写覆盖,与旧查找逻辑一致)。
+        val pairs = ArrayList<Pair<Double, Double>>(ts.size + bs.size)
+        for (i in ts.indices) if (i < tx.size) pairs.add(ts[i] to tx[i])
+        for (i in bs.indices) if (i < bx.size) pairs.add(bs[i] to bx[i])
+        pairs.sortBy { it.first }
+        val ms = ArrayList<Double>()
+        val mx = ArrayList<Double>()
+        for ((s, x) in pairs) {
+            if (ms.isNotEmpty() && kotlin.math.abs(s - ms[ms.size - 1]) <= eps) {
+                ms[ms.size - 1] = s; mx[mx.size - 1] = x
+            } else {
+                ms.add(s); mx.add(x)
+            }
+        }
         SysOnsets(
-            trebleStarts = com.musicsheet.tv.core.model.noteStartBeats(sys.treblePiece).toDoubleArray(),
-            trebleNoteX = sys.trebleLayout.noteX.toDoubleArray(),
-            bassStarts = com.musicsheet.tv.core.model.noteStartBeats(sys.bassPiece).toDoubleArray(),
-            bassNoteX = sys.bassLayout.noteX.toDoubleArray(),
+            trebleStarts = ts,
+            trebleNoteX = tx,
+            bassStarts = bs,
+            bassNoteX = bx,
             beatStart = sys.beatStart,
+            mergedStarts = ms.toDoubleArray(),
+            mergedX = mx.toDoubleArray(),
         )
     }
     // #6 totalHeight +16 顶部留白(对齐 Web score-sheet.ts:813: totalHeight = cumY - SYSTEM_GAP + 16)

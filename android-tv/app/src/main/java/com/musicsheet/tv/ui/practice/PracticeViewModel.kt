@@ -68,6 +68,8 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
     private val synth = SynthEngine()
     private val player = Player(synth)
     private var currentScoreId: String? = null
+    /** 左右切播放头时的"停顿 500ms 后续播"任务。 */
+    private var playheadResumeJob: kotlinx.coroutines.Job? = null
     // wake lock:播放时防息屏(对齐 03 §4.7)
     private val wakeLock: android.os.PowerManager.WakeLock by lazy {
         val pm = getApplication<android.app.Application>().getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
@@ -422,6 +424,7 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 进入/退出 seek 模式。进入时光标定位到当前 beat 所在小节 */
     fun toggleSeekMode() {
+        cancelPlayheadResume()
         val st = _state.value
         if (st.seekMode) {
             _state.value = _state.value.copy(seekMode = false)
@@ -440,6 +443,63 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         val newM = (_state.value.cursorMeasure + delta).coerceIn(0, total - 1)
         _state.value = _state.value.copy(cursorMeasure = newM)
         Log.i(TAG, "moveCursor delta=$delta → measure=$newM")
+    }
+
+    /** 供 Compose 播放头导航读取当前最新 beat(避免只依赖上一帧 collect 值)。 */
+    fun currentBeatNow(): Double = _beat.value.toDouble()
+
+    /** 播放头焦点导航 seek:跳到指定 beat;播放中默认继续播放。
+     *  pauseThenResume=true(左右切播放头):若本来在播放,先停在目标音(便于连续左右切),
+     *  500ms 内无新操作再从最新位置自动续播。
+     *  AB 循环开启且有选区时限制不跳出选区(与 confirmSeek 一致)。 */
+    fun seekByPlayhead(beat: Double, pauseThenResume: Boolean = false) {
+        val st = _state.value
+        val score = st.score ?: return
+        val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+        val totalBeats = score.meta.totalMeasures * bpb
+        val eps = com.musicsheet.tv.core.model.BEAT_EPS
+        val b = beat.coerceIn(0.0, (totalBeats - eps).coerceAtLeast(0.0))
+        val sel = st.abState.selection
+        if (st.abState.on && sel != null) {
+            val a = sel.startMeasure * bpb
+            val z = (sel.endMeasure + 1) * bpb
+            if (b < a - eps || b >= z - eps) {
+                Log.i(TAG, "seekByPlayhead rejected outside AB: b=$b range=[$a,$z)")
+                return
+            }
+        }
+        val pendingResume = playheadResumeJob?.isActive == true
+        val wasPlaying = st.playState == PlayState.PLAYING || pendingResume
+        cancelPlayheadResume()
+        if (wasPlaying && pauseThenResume) {
+            player.seek(b, false)
+            publishBeat(b)
+            _state.value = _state.value.copy(refreshTick = _state.value.refreshTick + 1)
+            playheadResumeJob = viewModelScope.launch {
+                kotlinx.coroutines.delay(500)
+                playheadResumeJob = null
+                if (_state.value.playState == PlayState.PAUSED) {
+                    val target = _beat.value.toDouble()
+                    player.seek(target, true)
+                    publishBeat(target)
+                    acquireWakeLock()
+                    Log.i(TAG, "seekByPlayhead auto-resume b=$target")
+                }
+            }
+        } else {
+            player.seek(b, wasPlaying)
+            publishBeat(b)
+            if (!wasPlaying) {
+                _state.value = _state.value.copy(refreshTick = _state.value.refreshTick + 1)
+            }
+        }
+        Log.i(TAG, "seekByPlayhead b=$b pauseThenResume=$pauseThenResume wasPlaying=$wasPlaying")
+    }
+
+    /** 取消"左右切播放头停顿后续播"定时器(手动播放/暂停、进 seek 模式或离开练琴页时调用)。 */
+    fun cancelPlayheadResume() {
+        playheadResumeJob?.cancel()
+        playheadResumeJob = null
     }
 
     /** 确认 seek:跳到光标小节开头并退出 seek 模式。
@@ -538,6 +598,7 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun togglePlay() {
+        cancelPlayheadResume()
         val cur = _state.value.playState
         Log.i(TAG, "togglePlay from $cur, beat=${currentBeat}")
         when (cur) {
