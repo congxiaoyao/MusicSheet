@@ -14,12 +14,12 @@ export type PlayState = 'stopped' | 'playing' | 'paused';
 
 // 算法钢琴音色参数(与 TV SynthEngine 保持一致)
 const PARTIAL_COUNT = 6;
-const PARTIAL_BASE = [1.0, 0.48, 0.26, 0.15, 0.09, 0.055];
+const PARTIAL_BASE = [1.0, 0.52, 0.29, 0.18, 0.115, 0.075];
 const VOICE_GAIN = 0.42;
 const WEB_ENV_PEAK = VOICE_GAIN * 0.5;   // 双弦(两个 osc)各占一半 → 合起来等幅 VOICE_GAIN
 const STRING_DETUNE_CENTS = 2.5;
 const HAMMER_NOISE_AMP = 0.018;
-const REVERB_WET_LEVEL = 0.12;
+const REVERB_WET_LEVEL = 0.10;
 const REVERB_DECAY_SEC = 0.28;
 
 export interface PlayerCallbacks {
@@ -467,7 +467,7 @@ export class Player {
     const f0 = 440 * Math.pow(2, (midi - 69) / 12);
     const pitchNorm = Math.min(1, Math.max(0, (midi - 24) / 72));
     const inharmB = 0.00016 * Math.pow(2, (midi - 60) / 18);
-    const brightness = 0.90 - 0.35 * pitchNorm;
+    const brightness = 0.98 - 0.32 * pitchNorm;
     const real = new Float32Array(PARTIAL_COUNT + 1);
     const imag = new Float32Array(PARTIAL_COUNT + 1);
     let sum = 0;
@@ -476,7 +476,7 @@ export class Player {
       const partialFreq = f0 * n * Math.sqrt(1 + inharmB * n * n);
       if (partialFreq > 16000) continue;
       let a = PARTIAL_BASE[i] * Math.pow(brightness, n - 1);
-      const hf = partialFreq / 6000;
+      const hf = partialFreq / 7000;
       a /= (1 + hf * hf);
       imag[n] = a;
       sum += a;
@@ -552,8 +552,8 @@ export class Player {
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
     filter.Q.value = 0.5;
-    const cutoffStart = Math.min(9500, Math.max(3000, 2200 + freq * 8));
-    const cutoffEnd = Math.max(650, cutoffStart * 0.35);
+    const cutoffStart = Math.min(10500, Math.max(3800, 2600 + freq * 9));
+    const cutoffEnd = Math.max(1000, cutoffStart * 0.42);
     filter.frequency.setValueAtTime(cutoffStart, start);
     filter.frequency.exponentialRampToValueAtTime(cutoffEnd, end + release + 0.02);
     gain.connect(filter);

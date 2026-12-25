@@ -38,7 +38,7 @@ class SynthEngine {
         private const val BLOCK_SAMPLES = 256
 
         private const val PARTIAL_COUNT = 6
-        private val PARTIAL_BASE = doubleArrayOf(1.0, 0.48, 0.26, 0.15, 0.09, 0.055)
+        private val PARTIAL_BASE = doubleArrayOf(1.0, 0.52, 0.29, 0.18, 0.115, 0.075)
         // 低次分音主要走慢衰减,高次分音更多走快衰减(模拟钢琴高次分音先消失)
         private val PARTIAL_SLOW_WEIGHT = doubleArrayOf(0.88, 0.76, 0.60, 0.45, 0.32, 0.22)
         private const val VOICE_GAIN = 0.42
@@ -46,7 +46,7 @@ class SynthEngine {
         private const val STRING_WEIGHT_A = 0.52
         private const val STRING_WEIGHT_B = 0.48
         private const val HAMMER_NOISE_AMP = 0.032
-        private const val REVERB_WET = 0.035
+        private const val REVERB_WET = 0.03
 
         private const val SIN_TABLE_SIZE = 4096
         private const val SIN_TABLE_MASK = SIN_TABLE_SIZE - 1
@@ -148,7 +148,7 @@ class SynthEngine {
         // 琴弦非谐性系数(低音小、高音大)
         val inharmB = 0.00016 * 2.0.pow((midi - 60) / 18.0)
         // 音区越高,高次分音占比越低
-        val brightness = 0.90 - 0.35 * pitchNorm
+        val brightness = 0.98 - 0.32 * pitchNorm
         val detune = 2.0.pow(STRING_DETUNE_CENTS / 1200.0)
 
         val rawAmp = DoubleArray(PARTIAL_COUNT)
@@ -159,7 +159,7 @@ class SynthEngine {
             if (partialFreq > 16000.0) continue
             var a = PARTIAL_BASE[i] * brightness.pow(n - 1)
             // 高频滚降(避免高音区金属感/刺耳)
-            val hf = partialFreq / 6000.0
+            val hf = partialFreq / 7000.0
             a /= (1.0 + hf * hf)
             rawAmp[i] = a
             ampSum += a
