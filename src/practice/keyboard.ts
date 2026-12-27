@@ -133,6 +133,14 @@ export interface KeyboardHandle {
   el: HTMLElement;
   /** controller 每帧调:传入当前响的原始 midi 集合(带左右手)。键盘内部做指法映射后点灯。 */
   setActiveMidis(items: ActiveNote[]): void;
+  /** MIDI 键盘实时按键(Note On):高亮对应键,独立于播放高亮。 */
+  midiNoteOn(midi: number): void;
+  /** MIDI 键盘松开按键(Note Off)。 */
+  midiNoteOff(midi: number): void;
+  /** 清除所有 MIDI 实时按键高亮(设备断开时)。 */
+  clearMidiPressed(): void;
+  /** 更新已识别的 MIDI 输入设备提示(空数组 = 隐藏)。 */
+  setMidiDevices(names: string[]): void;
   setHeight(height: number): void;
   setLabels(labels: KeyLabels): void;
   setFingering(f: Fingering): void;
@@ -178,6 +186,8 @@ export function buildKeyboard(initial: KeyboardInitial, cb: KeyboardCallbacks): 
 
   // 当前高亮的活跃音(带左右手,原始 midi),供标注/指法切换后重算高亮。
   let activeRawMidisItems: ActiveNote[] = [];
+  // MIDI 键盘实时按下的原始 midi(独立于播放高亮,用 .kb-midi-on 类)。
+  const pressedMidiNotes = new Set<number>();
 
   /** 构建键盘 DOM:白键固定宽 px + 黑键 px 定位。
    *  不用 rAF——纯函数与 DOM 同一套数学(文档 §3.2)。
@@ -248,6 +258,7 @@ export function buildKeyboard(initial: KeyboardInitial, cb: KeyboardCallbacks): 
       buildKeyboardDOM();
       // 重建后重应用高亮(keyElByMidi 换了新元素)。
       applyHighlight();
+      applyMidiHighlight();
     } else {
       // 键数没变,只更新现有键的 width/left(轻量,拖动不卡)。
       updateKeyWidths();
@@ -282,8 +293,26 @@ export function buildKeyboard(initial: KeyboardInitial, cb: KeyboardCallbacks): 
     }
   }
 
+  /** MIDI 实时按键高亮:与播放高亮同套指法映射,但用独立 .kb-midi-on 类,
+   *  播放每帧 applyHighlight 不会把它清掉。 */
+  function applyMidiHighlight(): void {
+    keyElByMidi.forEach(el => { el.classList.remove('kb-midi-on'); });
+    for (const midi of pressedMidiNotes) {
+      const target = highlightMidi({ midi, duration: 'quarter', dotted: false, accidental: null } as Note, key, fingering);
+      if (target === null) continue;
+      const el = keyElByMidi.get(target);
+      if (el) el.classList.add('kb-midi-on');
+    }
+  }
+
   // ── 键盘布局卡片:明确按钮触发，和琴键上沿的节拍反馈完全解耦 ──
   const bridge = h('div', 'kb-resizer-bridge');
+  // MIDI 输入设备提示(默认隐藏,识别到输入设备后显示设备名)。
+  const midiBadge = h('div', 'kb-midi-badge');
+  midiBadge.hidden = true;
+  const midiDot = h('span', 'kb-midi-dot');
+  const midiNameEl = h('span', 'kb-midi-name');
+  midiBadge.append(midiDot, midiNameEl);
   const trigger = h('button', 'kb-resizer-trigger');
   trigger.type = 'button';
   trigger.title = '调整键宽和键盘高度';
@@ -314,7 +343,7 @@ export function buildKeyboard(initial: KeyboardInitial, cb: KeyboardCallbacks): 
 
   cardBody.append(keywidthBox, heightBox);
   card.appendChild(cardBody);
-  bridge.append(card, trigger);
+  bridge.append(card, midiBadge, trigger);
   el.appendChild(bridge);
 
   // 点击打开，离开整块按钮/卡片后延迟收起；不再依赖不可见 hover 热区。
@@ -483,6 +512,32 @@ export function buildKeyboard(initial: KeyboardInitial, cb: KeyboardCallbacks): 
       activeRawMidisItems = items;
       applyHighlight();
     },
+    midiNoteOn(midi: number) {
+      if (pressedMidiNotes.has(midi)) return;
+      pressedMidiNotes.add(midi);
+      applyMidiHighlight();
+    },
+    midiNoteOff(midi: number) {
+      if (!pressedMidiNotes.delete(midi)) return;
+      applyMidiHighlight();
+    },
+    clearMidiPressed() {
+      if (pressedMidiNotes.size === 0) return;
+      pressedMidiNotes.clear();
+      applyMidiHighlight();
+    },
+    setMidiDevices(names: string[]) {
+      if (!names || names.length === 0) {
+        midiBadge.hidden = true;
+        midiBadge.title = '';
+        midiNameEl.textContent = '';
+        return;
+      }
+      const unique = [...new Set(names)];
+      midiBadge.hidden = false;
+      midiNameEl.textContent = unique.length === 1 ? unique[0] : `${unique[0]} +${unique.length - 1}`;
+      midiBadge.title = 'MIDI 输入：' + unique.join('、');
+    },
     setHeight(newH: number) {
       applyHeight(newH);
     },
@@ -495,6 +550,7 @@ export function buildKeyboard(initial: KeyboardInitial, cb: KeyboardCallbacks): 
       fingering = f;
       // 指法变化只影响高亮映射,不重建键盘。
       applyHighlight();
+      applyMidiHighlight();
       callbacks.onFingeringChange?.(fingering);
     },
     clearHighlight() {

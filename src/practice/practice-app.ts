@@ -27,6 +27,7 @@ import { buildMetronome } from './metronome';
 import { buildPracticeControls, HandFilter } from './practice-controls';
 import { AbSelection } from './ab-panel';
 import { computeActiveMidis, ActiveStaff } from './active-midis';
+import { startMidiInput, MidiInputHandle } from './midi-input';
 
 // ── 设置(全局,不分曲子) ──────────────────────────────────
 
@@ -167,6 +168,7 @@ export class PracticeApp {
   /** Space 播放/暂停的全局 keydown(练琴页专属;mount 注册 destroy 卸载)。 */
   private boundKeyDown!: (e: KeyboardEvent) => void;
   private hitEl: HTMLElement;
+  private midiInput: MidiInputHandle | null = null;
   private fallWrap!: HTMLElement;
   /** 上一帧的方块区行底(overlay 内 y),用于检测换行突跳(实时值突增)时沿用,实现平滑跟随。 */
   private lastFrameLineBottom: number | null = null;
@@ -381,6 +383,16 @@ export class PracticeApp {
       }
     };
     window.addEventListener('keydown', this.boundKeyDown);
+
+    // ── MIDI 输入(自动识别电钢琴等 MIDI 设备,按键实时高亮对应键) ──
+    this.midiInput = startMidiInput({
+      onNoteOn: (note) => { if (!this.destroyed) this.keyboard.midiNoteOn(note); },
+      onNoteOff: (note) => { if (!this.destroyed) this.keyboard.midiNoteOff(note); },
+      onDevicesChange: (devices) => {
+        if (!this.destroyed) this.keyboard.setMidiDevices(devices.map(d => d.name));
+      },
+      onError: (message) => { console.warn('[practice] MIDI 输入不可用:', message); },
+    });
   }
 
   // ── onTick 分发(文档 §2.3) ──
@@ -760,6 +772,8 @@ export class PracticeApp {
     this.destroyed = true;
     this.clearAbPauseTimer();
     this.player.dispose();
+    this.midiInput?.dispose();
+    this.midiInput = null;
     window.removeEventListener('resize', this.boundResize);
     window.removeEventListener('keydown', this.boundKeyDown);
     const scrollEl = this.scoreSheet.el.querySelector('.score-sheet-scroll');

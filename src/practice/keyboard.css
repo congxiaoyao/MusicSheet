@@ -18,6 +18,8 @@
   --kb-hand-L-strong: var(--practice-left-strong, #a95538);
   --kb-hand-R-soft: var(--practice-right-soft, rgba(79, 120, 201, 0.16));
   --kb-hand-L-soft: var(--practice-left-soft, rgba(211, 122, 88, 0.17));
+  --kb-midi: #2e9c78;
+  --kb-midi-strong: #1d7a5d;
 
   position: relative;
   isolation: isolate;
@@ -167,6 +169,25 @@
   text-shadow: 0 1px 2px rgba(47, 16, 9, .48);
 }
 
+/* ── MIDI 实时按键高亮:与播放提示(蓝/橙)区分的青绿色,按下即时反馈。 ──
+ * 与 .glow-R/.glow-L 可叠加:写在后面,同时命中时以按键反馈为准。 */
+.kb-key-w.kb-midi-on {
+  background: linear-gradient(180deg, #f5fffb 0%, #dff5eb 55%, #c4ebdc 100%);
+  border-color: #7fc2a9;
+  box-shadow: inset 0 5px 10px rgba(23, 107, 79, .22), inset 0 1px 0 rgba(255, 255, 255, .82), inset 0 -2px 0 rgba(23, 107, 79, .14), 0 0 0 1px rgba(46, 156, 120, .14);
+}
+.kb-key-b.kb-midi-on {
+  background: linear-gradient(180deg, #0f1f19 0%, #14362b 32%, #236a54 68%, #36a483 100%);
+  border-color: #2a7a61;
+  box-shadow: inset 0 6px 9px rgba(3, 15, 10, .58), inset 0 0 0 1px rgba(141, 224, 193, .28), inset 2px 0 0 rgba(54, 164, 131, .2), inset -2px 0 0 rgba(54, 164, 131, .2), inset 0 -5px 0 rgba(160, 233, 205, .45), 0 3px 6px rgba(27, 107, 81, .32);
+}
+.kb-key-w.kb-midi-on .kb-kname, .kb-key-w.kb-midi-on .kb-klabel { color: #173c30; }
+.kb-key-w.kb-midi-on .kb-ksolfege { color: #2c6b58; }
+.kb-key-b.kb-midi-on .kb-klabel, .kb-key-b.kb-midi-on .kb-ksolfege {
+  color: #eafff6;
+  text-shadow: 0 1px 2px rgba(5, 30, 22, .55);
+}
+
 /* ── 键盘布局入口:右侧显式按钮 + 向上展开卡片 ── */
 .kb-resizer-bridge {
   position: absolute;
@@ -174,6 +195,42 @@
   bottom: calc(100% + 10px);
   z-index: 14;
   pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* MIDI 输入设备提示(仅识别到设备时显示)。 */
+.kb-midi-badge {
+  height: 30px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 190px;
+  border: 1px solid rgba(170, 214, 197, .9);
+  border-radius: 9px;
+  background: rgba(247, 255, 251, .92);
+  color: #2f6d5a;
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+  box-shadow: 0 3px 12px rgba(25, 34, 49, .08), inset 0 1px 0 #fff;
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+.kb-midi-badge[hidden] { display: none; }
+.kb-midi-dot {
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--kb-midi);
+  box-shadow: 0 0 0 3px rgba(46, 156, 120, .14);
+  flex: none;
+}
+.kb-midi-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .kb-resizer-trigger {
   height: 30px; padding: 0 10px;
