@@ -11,6 +11,10 @@
     <uses-feature
         android:name="android.software.leanback"
         android:required="false" />
+    <!-- USB-MIDI 电钢琴:直接 raw USB 读取(电视无 MidiService) -->
+    <uses-feature
+        android:name="android.hardware.usb.host"
+        android:required="false" />
 
     <application
         android:name=".App"

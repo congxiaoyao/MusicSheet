@@ -62,6 +62,19 @@ val KeyBlackBase2 = Color(0xFF0F131B)
 val KeyWhiteBorder = Color(0xFFD9DEE7)
 val KeyBlackBorder = Color(0xFF111722)
 
+// ── MIDI 实时按键高亮(青绿,与播放提示的蓝/橙区分) ──
+val MidiKeyWhiteTop = Color(0xFFF5FFFB)
+val MidiKeyWhiteMid = Color(0xFFDFF5EB)
+val MidiKeyWhiteBot = Color(0xFFC4EBDC)
+val MidiKeyBorder = Color(0xFF7FC2A9)
+val MidiKeyWhiteLabel = Color(0xFF173C30)
+val MidiKeyBlack0 = Color(0xFF0F1F19)
+val MidiKeyBlack1 = Color(0xFF14362B)
+val MidiKeyBlack2 = Color(0xFF236A54)
+val MidiKeyBlack3 = Color(0xFF36A483)
+val MidiKeyBlackBorder = Color(0xFF2A7A61)
+val MidiKeyBlackLabel = Color(0xFFEAFFF6)
+
 // 深色主操作按钮(对齐 practice-app.css:26 --practice-action #252b36,播放按钮等用)
 val ActionDark = Color(0xFF252B36)
 

@@ -76,4 +76,17 @@ class FingeringTest {
         // 偏移 -7 = C3(48)
         assertEquals(48, whiteKeyOffset(60, -7))
     }
+
+    // ── MIDI 实时按键 → 屏幕键映射 ───────────────────────────────
+
+    @Test fun mapPressed_follow_identity() {
+        assertEquals(emptySet<Int>(), mapPressedMidis(emptySet(), keyC, FingeringMode.FOLLOW))
+        // follow:和弦 + 黑键都按原 midi 高亮
+        assertEquals(setOf(60, 64, 61), mapPressedMidis(setOf(60, 64, 61), keyC, FingeringMode.FOLLOW))
+    }
+
+    @Test fun mapPressed_cfixed_appliesKeyMapping() {
+        // G 大调 cfixed:按下的 G4(67)/A4(69) 映射到屏幕 C4(60)/D4(62)
+        assertEquals(setOf(60, 62), mapPressedMidis(setOf(67, 69), keyG, FingeringMode.CFIXED))
+    }
 }

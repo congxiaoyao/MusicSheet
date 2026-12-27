@@ -1,6 +1,7 @@
 package com.musicsheet.tv.ui.practice.coords
 
 import com.musicsheet.tv.core.model.Accidental
+import com.musicsheet.tv.core.model.DurationValue
 import com.musicsheet.tv.core.model.KeySig
 import com.musicsheet.tv.core.model.Note
 import com.musicsheet.tv.core.theory.noteToJianpu
@@ -44,4 +45,18 @@ fun highlightMidi(note: Note, key: KeySig, fingering: FingeringMode): Int? {
     if (g.accidental == Accidental.SHARP) m += 1
     else if (g.accidental == Accidental.FLAT) m -= 1
     return m
+}
+
+/**
+ * MIDI 键盘实时按下的音 → 屏幕键盘应高亮的键 midi。
+ * 与播放高亮共用同一套指法映射:follow 原样;cfixed 映射到 C 调键位(配合电钢琴移调)。
+ */
+fun mapPressedMidis(rawMidis: Set<Int>, key: KeySig, fingering: FingeringMode): Set<Int> {
+    if (rawMidis.isEmpty()) return emptySet()
+    val out = HashSet<Int>(rawMidis.size)
+    for (raw in rawMidis) {
+        val mapped = highlightMidi(Note(raw, DurationValue.QUARTER), key, fingering) ?: raw
+        out.add(mapped)
+    }
+    return out
 }

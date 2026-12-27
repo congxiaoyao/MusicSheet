@@ -35,6 +35,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
@@ -44,9 +45,11 @@ import com.musicsheet.tv.core.model.ActiveStaff
 import com.musicsheet.tv.core.model.Piece
 import com.musicsheet.tv.core.model.rangeToPiece
 import com.musicsheet.tv.core.model.beatsPerBar
+import com.musicsheet.tv.midi.UsbMidiInput
 import com.musicsheet.tv.render.ScoreMode
 import com.musicsheet.tv.ui.practice.coords.KeyRange
 import com.musicsheet.tv.ui.practice.coords.computeAutoRange
+import com.musicsheet.tv.ui.practice.coords.mapPressedMidis
 import com.musicsheet.tv.ui.practice.widgets.HandFilter
 import com.musicsheet.tv.ui.practice.widgets.Keyboard
 import com.musicsheet.tv.ui.practice.widgets.PracticeControls
@@ -82,6 +85,25 @@ fun PracticeScreen(
     //   只有谱面/瀑布/键盘这三个逐帧绘制的组件读 currentBeat。
     val currentBeat by viewModel.beat.collectAsState()
     val score = state.score
+
+    // ── USB-MIDI 电钢琴(自动识别 + 热插拔;弹奏时实时高亮屏幕键盘对应键) ──
+    val appContext = LocalContext.current.applicationContext
+    val midiPressedState = remember(scoreId) { mutableStateOf<Set<Int>>(emptySet()) }
+    DisposableEffect(scoreId) {
+        val midi = UsbMidiInput(
+            context = appContext,
+            onNoteOn = { note -> midiPressedState.value = midiPressedState.value + note },
+            onNoteOff = { note -> midiPressedState.value = midiPressedState.value - note },
+            onCleared = { midiPressedState.value = emptySet() },
+        )
+        midi.start()
+        onDispose { midi.stop() }
+    }
+    val midiPressedKeys = remember(midiPressedState.value, score?.meta?.key, state.fingering) {
+        val keySig = score?.meta?.key
+        if (keySig == null) emptySet()
+        else mapPressedMidis(midiPressedState.value, keySig, state.fingering)
+    }
 
     val sheetLayout = remember(score, state.scoreWidthDp, state.scoreMode) {
         score?.let { computeSheetLayout(it, state.scoreWidthDp.toDouble()) }
@@ -544,6 +566,7 @@ fun PracticeScreen(
                             labels = state.keyLabels,
                             key = score.meta.key,
                             activeKeys = activeKeys,
+                            pressedMidis = midiPressedKeys,
                             metroPulse = state.metroPulse,
                             modifier = Modifier.align(Alignment.BottomCenter),
                             height = keyboardHeightDp,

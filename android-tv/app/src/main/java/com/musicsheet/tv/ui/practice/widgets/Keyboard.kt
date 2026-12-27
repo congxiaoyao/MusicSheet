@@ -54,6 +54,8 @@ fun Keyboard(
     labels: KeyLabels = KeyLabels.NAME,
     key: KeySig = KEYS[KeyName.C]!!,
     activeKeys: Set<ActiveKey> = emptySet(),
+    /** MIDI 电钢琴实时按下的键(已按指法映射到屏幕键 midi),青绿色高亮。 */
+    pressedMidis: Set<Int> = emptySet(),
     metroPulse: Boolean = false,
     modifier: Modifier = Modifier,
     height: androidx.compose.ui.unit.Dp = 140.dp,
@@ -109,52 +111,65 @@ fun Keyboard(
                 val keyTop = railPx
                 val keyH = h - railPx
                 val activeMap = activeKeys.associate { it.midi to it.hand }
-                var hasActiveWhite = false
+                val pressedSet = pressedMidis
+                val litWhiteMidis = ArrayList<Int>()
                 for (midi in whiteKeys(range)) {
-                    val hand = activeMap[midi] ?: continue
-                    hasActiveWhite = true
+                    val hand = activeMap[midi]
+                    val isPressed = midi in pressedSet
+                    if (!isPressed && hand == null) continue
+                    litWhiteMidis.add(midi)
                     val x = offsetX + midiToX(midi, range, whiteW) - whiteW / 2f
-                    val isRight = hand == 'R'
-                    // 整键重填 glow 渐变(覆盖静态基础白色)+ glow border,对齐基线 drawKeyboard active 分支
-                    val glowFill = if (isRight) androidx.compose.ui.graphics.Brush.verticalGradient(
-                        0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowRTop, 1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowRBot)
-                    else androidx.compose.ui.graphics.Brush.verticalGradient(
-                        0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL0, 0.44f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL1,
-                        1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL2)
-                    drawRect(glowFill, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH), alpha = 1f)
-                    if (isRight) {
-                        // TV 远距离下 Web 的浅蓝高亮容易被白键底吞掉；补一层极淡整键蓝罩，保证蓝色方块落到白键时白键明确变蓝。
-                        drawRect(com.musicsheet.tv.ui.theme.HandRight.copy(alpha = 0.10f),
-                            topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH))
+                    if (isPressed) {
+                        // MIDI 实时按键:青绿高亮(优先级高于播放提示色)
+                        val fill = androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0f to com.musicsheet.tv.ui.theme.MidiKeyWhiteTop,
+                            0.55f to com.musicsheet.tv.ui.theme.MidiKeyWhiteMid,
+                            1f to com.musicsheet.tv.ui.theme.MidiKeyWhiteBot,
+                        )
+                        drawRect(fill, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH), alpha = 1f)
+                        drawRect(com.musicsheet.tv.ui.theme.MidiKeyBorder,
+                            topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.4f))
+                        drawWhiteKeyMidiGlow(x, keyTop, whiteW - 1f, keyH)
+                    } else {
+                        val isRight = hand == 'R'
+                        // 整键重填 glow 渐变(覆盖静态基础白色)+ glow border,对齐基线 drawKeyboard active 分支
+                        val glowFill = if (isRight) androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowRTop, 1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowRBot)
+                        else androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL0, 0.44f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL1,
+                            1f to com.musicsheet.tv.ui.theme.KeyWhiteGlowL2)
+                        drawRect(glowFill, topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH), alpha = 1f)
+                        if (isRight) {
+                            // TV 远距离下 Web 的浅蓝高亮容易被白键底吞掉；补一层极淡整键蓝罩，保证蓝色方块落到白键时白键明确变蓝。
+                            drawRect(com.musicsheet.tv.ui.theme.HandRight.copy(alpha = 0.10f),
+                                topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH))
+                        }
+                        drawRect(if (isRight) com.musicsheet.tv.ui.theme.KeyBorderR else com.musicsheet.tv.ui.theme.KeyBorderL,
+                            topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.4f))
+                        drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = isRight)
                     }
-                    drawRect(if (isRight) com.musicsheet.tv.ui.theme.KeyBorderR else com.musicsheet.tv.ui.theme.KeyBorderL,
-                        topLeft = Offset(x, keyTop), size = Size(whiteW - 1f, keyH),
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.4f))
-                    drawWhiteKeyGlow(x, keyTop, whiteW - 1f, keyH, isRight = isRight)
                     // ★ glow 整键重填会覆盖静态层画好的键面标注 —— 必须重绘一次。
                     //   用 active 专用深色(ACTIVE_KEY_LABEL_COLOR),在 glow 渐变底上比原灰色更清晰。
                     //   (模拟器截图证据:点亮的 F2 键标注消失,而相邻未点亮键标注正常。)
                     if (labels != KeyLabels.NONE) {
                         drawKeyLabelToCanvas(drawContext.canvas.nativeCanvas, midi,
-                            x + whiteW / 2f, h, whiteW, labels, key, railPx, active = true)
+                            x + whiteW / 2f, h, whiteW, labels, key, railPx,
+                            active = true, midiPressed = isPressed)
                     }
                 }
-                // ★ 有 active 白键时,白键 glow 整键重填会盖住黑键——需把黑键重画一遍压住白键边缘
-                //   (黑键应始终在白键之上,对齐真实钢琴视觉)。仅在需要时执行,避免无 active 时的开销。
-                //   ★ 性能:只重画**与 active 白键横向相交**的黑键(每个白键最多牵连左右 2 个),
-                //     而非全部 ~30 个黑键 —— 后者会带来每帧 30 次 drawRect + 30 次 drawText 的无谓开销
-                //     (软件渲染的 TV/模拟器上尤其明显)。
-                val dirtyBlacks = if (hasActiveWhite) {
+                // ★ 有高亮白键时,白键 glow 整键重填会盖住黑键——需把黑键重画一遍压住白键边缘
+                //   (黑键应始终在白键之上,对齐真实钢琴视觉)。仅在需要时执行,避免无高亮时的开销。
+                //   ★ 性能:只重画**与高亮白键横向相交**的黑键(每个白键最多牵连左右 2 个)。
+                val dirtyBlacks = if (litWhiteMidis.isNotEmpty()) {
                     val bw = blackKeyWidth(whiteW)
                     blackKeys(range).filter { bm ->
                         val bx = offsetX + midiToX(bm, range, whiteW) - bw / 2f
-                        activeMap.keys.any { am ->
-                            if (!com.musicsheet.tv.ui.practice.coords.isWhite(am)) false
-                            else {
-                                val wx = offsetX + midiToX(am, range, whiteW) - whiteW / 2f
-                                // 区间相交判定:[bx, bx+bw] ∩ [wx, wx+whiteW]
-                                bx < wx + whiteW && bx + bw > wx
-                            }
+                        litWhiteMidis.any { wm ->
+                            val wx = offsetX + midiToX(wm, range, whiteW) - whiteW / 2f
+                            // 区间相交判定:[bx, bx+bw] ∩ [wx, wx+whiteW]
+                            bx < wx + whiteW && bx + bw > wx
                         }
                     }
                 } else emptyList()
@@ -166,31 +181,49 @@ fun Keyboard(
                         railPx + (h - railPx) * 0.62f - 4f, 4f)
                     // ★ 必需传 labels/key —— 本次重画会覆盖静态 bitmap 上这些黑键的区域,
                     //   不重绘文字就会把它们的标注抹掉。
-                    //   (这正是模拟器像素探针发现"黑键无标注"的根因:探针在黑键中心列只读到
-                    //    纯渐变色 26,32,41→11,15,22,零标注像素 —— 因为只要有白键点亮,
-                    //    这里就会用无文字版本重画黑键。)
                     drawBlackKeysBaseToCanvas(drawContext.canvas.nativeCanvas,
                         range, whiteW, offsetX, railPx, h, blackKeyPaint, blackBotInsetPaint,
-                        labels, key, activeMidis = activeMap.keys, only = dirtyBlacks)
+                        labels, key, activeMidis = activeMap.keys + pressedSet, only = dirtyBlacks)
                 }
                 val blackW = blackKeyWidth(whiteW)
                 val blackH = (h - railPx) * 0.62f
                 for (midi in blackKeys(range)) {
-                    val hand = activeMap[midi] ?: continue
+                    val hand = activeMap[midi]
+                    val isPressed = midi in pressedSet
+                    if (!isPressed && hand == null) continue
                     val x = offsetX + midiToX(midi, range, whiteW) - blackW / 2f
-                    val isRight = hand == 'R'
-                    // 整键重填 glow 渐变(覆盖静态基础黑色)+ glow border
-                    val glowFill = if (isRight) androidx.compose.ui.graphics.Brush.verticalGradient(
-                        0f to com.musicsheet.tv.ui.theme.KeyBlackGlowR0, 0.32f to com.musicsheet.tv.ui.theme.KeyBlackGlowR1,
-                        0.68f to com.musicsheet.tv.ui.theme.KeyBlackGlowR2, 1f to com.musicsheet.tv.ui.theme.KeyBlackGlowR3)
-                    else androidx.compose.ui.graphics.Brush.verticalGradient(
-                        0f to com.musicsheet.tv.ui.theme.KeyBlackGlowL0, 0.32f to com.musicsheet.tv.ui.theme.KeyBlackGlowL1,
-                        0.68f to com.musicsheet.tv.ui.theme.KeyBlackGlowL2, 1f to com.musicsheet.tv.ui.theme.KeyBlackGlowL3)
-                    drawRect(glowFill, topLeft = Offset(x, railPx), size = Size(blackW, blackH))
-                    drawRect(if (isRight) com.musicsheet.tv.ui.theme.KeyBlackBorderR else com.musicsheet.tv.ui.theme.KeyBlackBorderL,
-                        topLeft = Offset(x, railPx), size = Size(blackW, blackH),
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
-                    drawBlackKeyGlow(x, railPx, blackW, blackH, isRight = isRight)
+                    if (isPressed) {
+                        val fill = androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0f to com.musicsheet.tv.ui.theme.MidiKeyBlack0,
+                            0.32f to com.musicsheet.tv.ui.theme.MidiKeyBlack1,
+                            0.68f to com.musicsheet.tv.ui.theme.MidiKeyBlack2,
+                            1f to com.musicsheet.tv.ui.theme.MidiKeyBlack3,
+                        )
+                        drawRect(fill, topLeft = Offset(x, railPx), size = Size(blackW, blackH))
+                        drawRect(com.musicsheet.tv.ui.theme.MidiKeyBlackBorder,
+                            topLeft = Offset(x, railPx), size = Size(blackW, blackH),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
+                        drawBlackKeyMidiGlow(x, railPx, blackW, blackH)
+                        if (labels != KeyLabels.NONE) {
+                            drawKeyLabelToCanvas(drawContext.canvas.nativeCanvas, midi,
+                                x + blackW / 2f, h, whiteW, labels, key, railPx,
+                                active = true, midiPressed = true)
+                        }
+                    } else {
+                        val isRight = hand == 'R'
+                        // 整键重填 glow 渐变(覆盖静态基础黑色)+ glow border
+                        val glowFill = if (isRight) androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0f to com.musicsheet.tv.ui.theme.KeyBlackGlowR0, 0.32f to com.musicsheet.tv.ui.theme.KeyBlackGlowR1,
+                            0.68f to com.musicsheet.tv.ui.theme.KeyBlackGlowR2, 1f to com.musicsheet.tv.ui.theme.KeyBlackGlowR3)
+                        else androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0f to com.musicsheet.tv.ui.theme.KeyBlackGlowL0, 0.32f to com.musicsheet.tv.ui.theme.KeyBlackGlowL1,
+                            0.68f to com.musicsheet.tv.ui.theme.KeyBlackGlowL2, 1f to com.musicsheet.tv.ui.theme.KeyBlackGlowL3)
+                        drawRect(glowFill, topLeft = Offset(x, railPx), size = Size(blackW, blackH))
+                        drawRect(if (isRight) com.musicsheet.tv.ui.theme.KeyBlackBorderR else com.musicsheet.tv.ui.theme.KeyBlackBorderL,
+                            topLeft = Offset(x, railPx), size = Size(blackW, blackH),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1f))
+                        drawBlackKeyGlow(x, railPx, blackW, blackH, isRight = isRight)
+                    }
                 }
                 // 3. metroPulse 判定线
                 //   【P2-2】对齐 Web .pr-hit:默认 opacity:0(不可见),仅 .pulse 时亮起。
@@ -378,6 +411,7 @@ private fun labelTextSize(whiteW: Float): Float = (whiteW * 0.28f).coerceIn(9f, 
 private fun drawKeyLabelToCanvas(
     canvas: android.graphics.Canvas, midi: Int, cx: Float, height: Float, whiteW: Float,
     labels: KeyLabels, key: KeySig, railPx: Float, active: Boolean = false,
+    midiPressed: Boolean = false,
 ) {
     if (labels == KeyLabels.NONE) return
     val pc = ((midi % 12) + 12) % 12
@@ -387,6 +421,7 @@ private fun drawKeyLabelToCanvas(
     // 黑键标注画在黑键内(底部偏上),用浅色以在深底上可读；白键标注画在白键底部。
     val baseY = if (isBlackKey) blackLabelBaselineY(height, railPx) else height - 4f
     labelPaintDim.color = when {
+        midiPressed -> if (isBlackKey) MIDI_BLACK_LABEL_COLOR else MIDI_WHITE_LABEL_COLOR
         active -> ACTIVE_KEY_LABEL_COLOR
         isBlackKey -> BLACK_KEY_LABEL_COLOR
         else -> WHITE_KEY_LABEL_COLOR
@@ -414,6 +449,9 @@ private const val WHITE_KEY_LABEL_COLOR = 0xFF7D8796.toInt()
 private const val BLACK_KEY_LABEL_COLOR = 0xFFB8C0CC.toInt()
 /** active(点亮)键的标注色 —— glow 渐变底上需更深/更实才看得清。 */
 private const val ACTIVE_KEY_LABEL_COLOR = 0xFF2A3342.toInt()
+/** MIDI 按键高亮键的标注色(白键深绿字 / 黑键浅绿白字)。 */
+private const val MIDI_WHITE_LABEL_COLOR = 0xFF173C30.toInt()
+private const val MIDI_BLACK_LABEL_COLOR = 0xFFEAFFF6.toInt()
 
 /** 黑键标注基线 y。blackBot = railPx + (height-railPx)*0.62,标注贴黑键底部内侧 5px。 */
 private fun blackLabelBaselineY(height: Float, railPx: Float): Float {

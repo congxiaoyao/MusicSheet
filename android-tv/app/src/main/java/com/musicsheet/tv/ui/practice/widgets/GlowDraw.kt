@@ -260,6 +260,62 @@ fun DrawScope.drawBlackKeyGlow(
     )
 }
 
+// ── MIDI 实时按键高亮(MIDI 键盘按下反馈,青绿色) ───────────────
+
+/** 白键 MIDI 按下高亮:顶内凹阴影 + 亮边 + 底边 + 外框。 */
+fun DrawScope.drawWhiteKeyMidiGlow(x: Float, keyTop: Float, w: Float, keyH: Float) {
+    val strong = Color(0xFF176B4F)
+    // top inset
+    drawRect(
+        brush = Brush.verticalGradient(0f to strong.copy(alpha = 0.22f), 1f to strong.copy(alpha = 0f)),
+        topLeft = Offset(x, keyTop),
+        size = Size(w, KW_TOP_INSET_H),
+    )
+    // top highlight
+    drawRect(
+        color = Color.White.copy(alpha = 0.82f),
+        topLeft = Offset(x, keyTop),
+        size = Size(w, 1f),
+    )
+    // bottom edge
+    drawLine(
+        color = strong.copy(alpha = 0.14f),
+        start = Offset(x, keyTop + keyH - 1f),
+        end = Offset(x + w, keyTop + keyH - 1f),
+        strokeWidth = 2f,
+    )
+    // outer ring
+    drawRect(
+        color = com.musicsheet.tv.ui.theme.MidiKeyBlack3.copy(alpha = 0.14f),
+        topLeft = Offset(x - 0.5f, keyTop),
+        size = Size(w + 1f, keyH),
+        style = Stroke(width = 1f),
+    )
+}
+
+/** 黑键 MIDI 按下高亮:暗顶 + 内亮框 + 侧光 + 底彩条。 */
+fun DrawScope.drawBlackKeyMidiGlow(x: Float, keyTop: Float, w: Float, blackH: Float) {
+    drawRect(
+        brush = Brush.verticalGradient(0f to Color.Black.copy(alpha = 0.58f), 1f to Color.Black.copy(alpha = 0f)),
+        topLeft = Offset(x, keyTop),
+        size = Size(w, KB_TOP_INSET_H),
+    )
+    drawRect(
+        color = Color(0xFF8DE0C1).copy(alpha = 0.28f),
+        topLeft = Offset(x, keyTop),
+        size = Size(w, blackH),
+        style = Stroke(width = 1f),
+    )
+    val side = com.musicsheet.tv.ui.theme.MidiKeyBlack3.copy(alpha = 0.20f)
+    drawLine(side, Offset(x + 1f, keyTop), Offset(x + 1f, keyTop + blackH), strokeWidth = 2f)
+    drawLine(side, Offset(x + w - 1f, keyTop), Offset(x + w - 1f, keyTop + blackH), strokeWidth = 2f)
+    drawRect(
+        color = Color(0xFFA0E9CD).copy(alpha = 0.45f),
+        topLeft = Offset(x, keyTop + blackH - KB_BOT_STRIP_H),
+        size = Size(w, KB_BOT_STRIP_H),
+    )
+}
+
 /**
  * 基础白键(非高亮)inset 阴影:底内阴影 + 顶白边。
  * 对齐 keyboard.css .kb-key-w box-shadow。
