@@ -35,7 +35,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.foundation.layout.size as layoutSize
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +56,19 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.ui.unit.sp
 import com.musicsheet.tv.ui.theme.Accent
+
+/** 记录控件获得焦点(用于播放头退出时还原到上一个焦点位置);不改动焦点样式本身 */
+@Composable
+private fun Modifier.trackFocus(history: FocusHistory?, existing: FocusRequester? = null): Modifier {
+    if (history == null) return this
+    val req = existing ?: remember { FocusRequester() }
+    DisposableEffect(req, history) {
+        onDispose { history.forget(req) }
+    }
+    return this
+        .focusRequester(req)
+        .onFocusChanged { if (it.hasFocus) history.record(req) }
+}
 
 // 单手过滤模式
 enum class HandFilter { BOTH, RIGHT, LEFT }
@@ -73,8 +90,10 @@ private fun CtrlButton(
     val borderColor = if (highlighted) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Line
     val bgColor = if (highlighted) com.musicsheet.tv.ui.theme.Card else bg
     val contentColor = if (highlighted) com.musicsheet.tv.ui.theme.Accent else tint
+    val history = LocalFocusHistory.current
     Box(
         modifier = modifier
+            .trackFocus(history)
             .size(44.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(bgColor)
@@ -126,8 +145,6 @@ private fun Modifier.tvFocusable(
 @Composable
 fun PracticeControls(
     title: String,
-    keyLabel: String,
-    timeLabel: String,
     currentMeasure: Int,
     totalMeasures: Int,
     playState: PlayState,
@@ -143,23 +160,35 @@ fun PracticeControls(
     scoreWidthDp: Int,
     abPanelOpen: Boolean,
     abInterval: Double,
-    abGridMarking: Boolean,
-    abGridCursor: Int,
-    /** 【P1-3】网格标记阶段:false=等待标 A,true=等待标 B。用于提示文案与已标 A 高亮。 */
+    /** AB 播放头选区模式:方向键移动播放头,OK 依次标 A/B,BACK 取消 */
+    abSelecting: Boolean = false,
+    /** 当前 AB 选区(面板显示用) */
+    abSelection: com.musicsheet.tv.ui.practice.AbSelection? = null,
+    /** 选区阶段:false=等待标 A,true=已标 A 等待标 B */
     abMarkingB: Boolean = false,
-    /** 【P1-3】已标定的 A 小节(网格上用弱 accent 标出)。 */
+    /** 已标定的 A 小节 */
     abPendingA: Int? = null,
+    abPendingARowEnd: Boolean = false,
+    /** AB 选区当前小节线边界 */
+    abSelectMeasure: Int = 0,
+    abSelectRowEnd: Boolean = false,
     whiteW: Float,
     onBack: () -> Unit,
     onTogglePlay: () -> Unit,
+    /** 跟弹开关状态/时钟(低频;跟弹时播放按钮看 followClockRunning) */
+    followOn: Boolean = false,
+    followBackingOn: Boolean = false,
+    followClockRunning: Boolean = false,
+    onToggleFollow: () -> Unit = {},
+    onToggleBacking: () -> Unit = {},
     onHand: (HandFilter) -> Unit,
     onMetro: () -> Unit,
     onSpeedChange: (Float) -> Unit,
     onToggleAb: () -> Unit,
     onToggleAbPanel: () -> Unit,
-    onSetAbPreset: (String) -> Unit,
     onSetAbInterval: (Double) -> Unit,
-    onToggleAbGridMarking: () -> Unit,
+    onEnterAbSelect: () -> Unit = {},
+    onCancelAbSelect: () -> Unit = {},
     onClearAb: () -> Unit,
     onToggleSettings: () -> Unit,
     onSetScoreMode: (com.musicsheet.tv.render.ScoreMode) -> Unit,
@@ -171,9 +200,19 @@ fun PracticeControls(
     onSetBaseBpm: (Int) -> Unit = {},
     /** 进入练琴页时的初始焦点目标(播放按钮)。 */
     playFocusRequester: FocusRequester? = null,
+    abSelectFocusRequester: FocusRequester? = null,
     onPlayFocusChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val history = LocalFocusHistory.current
+    // 打开 AB 面板后焦点自动落到「选区」按钮(选区模式本身会把焦点交给播放头)
+    val abSelectFocus = abSelectFocusRequester ?: remember { FocusRequester() }
+    LaunchedEffect(abPanelOpen) {
+        if (abPanelOpen && !abSelecting) {
+            withFrameNanos { }
+            runCatching { abSelectFocus.requestFocus() }
+        }
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -187,13 +226,14 @@ fun PracticeControls(
                     size = Size(size.width, bw),
                 )
             }
-            .padding(horizontal = 18.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         // 返回(34×34 圆角10 灰,对齐 .pr-back)
         Box(
             modifier = Modifier
+                .trackFocus(history)
                 .size(34.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onBack)
@@ -208,41 +248,23 @@ fun PracticeControls(
             fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            // 调号/拍号/小节移到舞台侧边卡片后,顶栏腾出空间:标题可放宽,仍保持单行省略
             modifier = Modifier.widthIn(max = 210.dp),
         )
-        // 徽章(胶囊形 圆角999,对齐 .pr-meta span)
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(com.musicsheet.tv.ui.theme.ChipBg)
-                .border(1.dp, com.musicsheet.tv.ui.theme.ChipBorder, RoundedCornerShape(50))
-                .padding(horizontal = 7.dp, vertical = 2.dp)
-        ) { Text(keyLabel, color = com.musicsheet.tv.ui.theme.Ink2, fontSize = 10.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium) }
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(com.musicsheet.tv.ui.theme.ChipBg)
-                .border(1.dp, com.musicsheet.tv.ui.theme.ChipBorder, RoundedCornerShape(50))
-                .padding(horizontal = 7.dp, vertical = 2.dp)
-        ) { Text(timeLabel, color = com.musicsheet.tv.ui.theme.Ink2, fontSize = 10.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium) }
-        // 当前小节号常显(对齐 03 §4.7 TV 增强)
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(com.musicsheet.tv.ui.theme.ChipBg)
-                .border(1.dp, com.musicsheet.tv.ui.theme.ChipBorder, RoundedCornerShape(50))
-                .padding(horizontal = 7.dp, vertical = 2.dp)
-        ) { Text("第 ${currentMeasure + 1}/$totalMeasures 小节", color = com.musicsheet.tv.ui.theme.Ink2, fontSize = 10.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium) }
-
-        Spacer(Modifier.width(8.dp))
-
         // 播放/暂停(40×40 圆形深色 action,对齐 .pr-play)
         PlayPauseButton(
-            isPlaying = playState == PlayState.PLAYING,
+            isPlaying = if (followOn) followClockRunning else playState == PlayState.PLAYING,
             onClick = onTogglePlay,
             focusRequester = playFocusRequester,
             onFocusChanged = onPlayFocusChanged,
         )
+
+        // 跟弹开关(样参考 AB 按钮:激活文字变色 + 左圆点常亮)
+        FollowToggleButton(label = "跟弹", on = followOn, onClick = onToggleFollow)
+        // 伴奏开关:仅跟弹开启且当前是单手时显示
+        if (followOn && handFilter != HandFilter.BOTH) {
+            FollowToggleButton(label = "伴奏", on = followBackingOn, onClick = onToggleBacking)
+        }
 
         // AB 循环(激活只文字变色 + 左圆点常亮,对齐 .pr-ab-btn)
         AbToggleButton(on = abOn, panelOpen = abPanelOpen, onClick = onToggleAbPanel)
@@ -267,6 +289,7 @@ fun PracticeControls(
                 }
                 Box(
                     modifier = Modifier
+                        .trackFocus(history)
                         .clip(RoundedCornerShape(7.dp))
                         .background(if (selected) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
                         .clickable { onHand(hf) }
@@ -305,11 +328,11 @@ fun PracticeControls(
                 fontSize = 10.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
         }
 
-        // 设置齿轮(开关浮层)
-        CtrlButton(text = "设置", onClick = onToggleSettings, highlighted = settingsOpen)
+        // 设置图标(开关浮层;不用文字/emoji 节省顶栏空间)
+        CtrlButton(icon = Icons.Default.Settings, text = "设置", onClick = onToggleSettings, highlighted = settingsOpen)
     }
 
-    // AB 面板浮层(浅色卡片:选区预设 + 间隔调节 + 循环开关 + 网格)
+    // AB 面板浮层(浅色卡片:播放头选区 + 间隔调节 + 循环开关 + 清除)
     if (abPanelOpen) {
         Column(
             modifier = Modifier
@@ -317,31 +340,19 @@ fun PracticeControls(
                 .background(com.musicsheet.tv.ui.theme.Card)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
+        if (!abSelecting) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text("AB选区:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
-            // 分段容器(对齐 .pr-seg:SegBg 底 + 选中白底 accent 字)
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(com.musicsheet.tv.ui.theme.SegBg)
-                    .padding(2.dp),
-                horizontalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                listOf("full" to "整曲", "first" to "前半", "second" to "后半").forEach { (preset, label) ->
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(com.musicsheet.tv.ui.theme.Card)
-                            .clickable { onSetAbPreset(preset) }
-                            .tvFocusable(4)
-                            .padding(horizontal = 9.dp, vertical = 3.dp),
-                    ) { Text(label, color = com.musicsheet.tv.ui.theme.Ink2, fontSize = 12.sp) }
-                }
-            }
+            Text(
+                if (abSelection != null) "${abSelection.startMeasure + 1}-${abSelection.endMeasure + 1}" else "未设置",
+                color = if (abSelection != null) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Muted2,
+                fontSize = 13.sp,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+            )
             Text("间隔:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
             Row(
                 modifier = Modifier
@@ -354,6 +365,7 @@ fun PracticeControls(
                     val selected = abInterval == beats
                     Box(
                         modifier = Modifier
+                            .trackFocus(history)
                             .clip(RoundedCornerShape(4.dp))
                             .background(if (selected) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
                             .clickable { onSetAbInterval(beats) }
@@ -362,61 +374,46 @@ fun PracticeControls(
                     ) { Text("${label}拍", color = if (selected) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Muted2, fontSize = 12.sp, fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Medium) }
                 }
             }
-            // 循环开关 + 清除 + 精确选区
+            // 循环开关 + 清除 + 播放头选区
             CtrlButton(text = if (abOn) "循环开" else "循环关", onClick = onToggleAb, highlighted = abOn)
             CtrlButton(text = "清除", onClick = onClearAb)
-            CtrlButton(text = "精确", onClick = onToggleAbGridMarking, highlighted = abGridMarking)
+            CtrlButton(
+                text = if (abSelecting) "取消" else "选区",
+                onClick = if (abSelecting) onCancelAbSelect else onEnterAbSelect,
+                highlighted = abSelecting,
+                modifier = Modifier.focusRequester(abSelectFocus),
+            )
         }
-        // 小节网格(精确选区模式:浅色卡片,光标 accent 高亮)
-        if (abGridMarking) {
+        }
+        // 播放头选区提示
+        if (abSelecting) {
+            fun boundaryLabel(b: Int, rowEnd: Boolean): String = when {
+                b >= totalMeasures -> "曲尾"
+                rowEnd && b > 0 -> "第 ${b.coerceIn(1, totalMeasures.coerceAtLeast(1))} 小节末"
+                else -> "第 ${(b + 1).coerceIn(1, totalMeasures.coerceAtLeast(1))} 小节"
+            }
+            val curLabel = boundaryLabel(abSelectMeasure, abSelectRowEnd)
+            val aLabel = boundaryLabel(abPendingA ?: 0, abPendingARowEnd)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(com.musicsheet.tv.ui.theme.ScorePaperDim)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    if (abMarkingB) "←→移光标 OK标B点:" else "←→移光标 OK标A点:",
-                    color = if (abMarkingB) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Muted,
+                    if (abMarkingB) "选 B 点: 当前$curLabel (A 点$aLabel)"
+                    else "选 A 点: 当前$curLabel",
+                    color = if (abMarkingB) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Ink2,
                     fontSize = 13.sp,
-                    fontWeight = if (abMarkingB) androidx.compose.ui.text.font.FontWeight.SemiBold
-                        else androidx.compose.ui.text.font.FontWeight.Normal,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
                 )
-                Row(
-                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                (0 until totalMeasures).forEach { mi ->
-                    val isCursor = mi == abGridCursor
-                    val isPendingA = abPendingA != null && mi == abPendingA
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(
-                                when {
-                                    isCursor -> com.musicsheet.tv.ui.theme.Accent
-                                    isPendingA -> com.musicsheet.tv.ui.theme.AccentSoft
-                                    else -> com.musicsheet.tv.ui.theme.SegBg
-                                }
-                            )
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            if (isPendingA && !isCursor) "A" else "${mi + 1}",
-                            color = when {
-                                isCursor -> Color.White
-                                isPendingA -> com.musicsheet.tv.ui.theme.Accent
-                                else -> com.musicsheet.tv.ui.theme.Ink2
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = if (isPendingA) androidx.compose.ui.text.font.FontWeight.Bold
-                                else androidx.compose.ui.text.font.FontWeight.Normal,
-                        )
-                    }
-                }
-                }
+                Text(
+                    "←→↑↓ 移动播放头 · OK 确认 · BACK 取消",
+                    color = com.musicsheet.tv.ui.theme.Muted,
+                    fontSize = 12.sp,
+                )
             }
         }
         }
@@ -456,9 +453,11 @@ fun PracticeControls(
 
 @Composable
 private fun ToggleChip(label: String, on: Boolean, onToggle: () -> Unit) {
+    val history = LocalFocusHistory.current
     Text("$label:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
     Box(
         modifier = Modifier
+            .trackFocus(history)
             .height(26.dp)
             .defaultMinSize(minWidth = 48.dp)
             .clip(RoundedCornerShape(999.dp))
@@ -476,6 +475,7 @@ private fun ToggleChip(label: String, on: Boolean, onToggle: () -> Unit) {
 /** 分段控件组(SegBg 容器 + 选中白底 accent 字,对齐 .pr-seg) */
 @Composable
 private fun <T> SegGroup(label: String, options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
+    val history = LocalFocusHistory.current
     Text("$label:", color = com.musicsheet.tv.ui.theme.Muted, fontSize = 13.sp)
     Row(
         modifier = Modifier
@@ -488,6 +488,7 @@ private fun <T> SegGroup(label: String, options: List<Pair<T, String>>, selected
             val sel = value == selected
             Box(
                 modifier = Modifier
+                    .trackFocus(history)
                     .clip(RoundedCornerShape(4.dp))
                     .background(if (sel) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
                     .clickable { onSelect(value) }
@@ -501,12 +502,38 @@ private fun <T> SegGroup(label: String, options: List<Pair<T, String>>, selected
     }
 }
 
+/** 跟弹/伴奏按钮(样式对齐 AB 按钮,可用遥控器聚焦) */
+@Composable
+private fun FollowToggleButton(label: String, on: Boolean, onClick: () -> Unit) {
+    val history = LocalFocusHistory.current
+    Box(
+        modifier = Modifier
+            .trackFocus(history)
+            .height(32.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (on) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
+            .then(if (on) Modifier.border(1.dp, com.musicsheet.tv.ui.theme.AccentSoft, RoundedCornerShape(9.dp)) else Modifier)
+            .clickable(onClick = onClick)
+            .tvFocusable(9)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(if (on) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Line))
+            Text(label, color = if (on) com.musicsheet.tv.ui.theme.Accent else com.musicsheet.tv.ui.theme.Muted2,
+                fontSize = 12.sp, fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Medium)
+        }
+    }
+}
+
 /** AB 按钮(激活文字变色加粗 + 左圆点常亮,对齐 .pr-ab-btn) */
 @Composable
 private fun AbToggleButton(on: Boolean, panelOpen: Boolean, onClick: () -> Unit) {
+    val history = LocalFocusHistory.current
     val active = on || panelOpen
     Box(
         modifier = Modifier
+            .trackFocus(history)
             .height(32.dp)
             .clip(RoundedCornerShape(9.dp))
             .background(if (active) com.musicsheet.tv.ui.theme.Card else androidx.compose.ui.graphics.Color.Transparent)
@@ -528,9 +555,11 @@ private fun AbToggleButton(on: Boolean, panelOpen: Boolean, onClick: () -> Unit)
 /** 节拍器按钮(.dot 图标,脉冲时亮起,对齐 .pr-metro) */
 @Composable
 private fun MetroButton(on: Boolean, pulse: Boolean, onClick: () -> Unit) {
+    val history = LocalFocusHistory.current
     val active = on || pulse
     Box(
         modifier = Modifier
+            .trackFocus(history)
             .height(32.dp)
             .clip(RoundedCornerShape(9.dp))
             .background(if (active) com.musicsheet.tv.ui.theme.AccentSoft else androidx.compose.ui.graphics.Color.Transparent)
@@ -563,9 +592,12 @@ private fun PlayPauseButton(
     onFocusChanged: (Boolean) -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(false) }
+    val history = LocalFocusHistory.current
     val scale by animateFloatAsState(if (focused) 1.12f else 1f, tween(140), label = "playFocusScale")
+    val trackRequester = focusRequester ?: remember { FocusRequester() }
     Box(
         modifier = Modifier
+            .trackFocus(history, trackRequester)
             .size(40.dp)
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(CircleShape)
@@ -586,10 +618,8 @@ private fun PlayPauseButton(
             .drawBehind {
                 if (focused) drawCircle(com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.32f), radius = size.minDimension * 0.7f)
             }
-            .clickable(onClick = onClick)
             .onFocusChanged { focused = it.isFocused; onFocusChanged(it.isFocused) }
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .focusable(),
+            .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (isPlaying) {

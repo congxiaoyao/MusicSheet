@@ -96,6 +96,20 @@ fun ScoreSheet(
     seekMode: Boolean = false,
     cursorMeasure: Int = 0,
     abSelection: com.musicsheet.tv.ui.practice.AbSelection? = null,
+    /** 跟弹模式:播放头在相邻 onset 之间按拍位线性插值,不依赖 isPlaying */
+    followMode: Boolean = false,
+    /** 跟弹单手伴奏位置(拍位);null=不画(含预备拍期间) */
+    backingBeat: Float? = null,
+    /** AB 选区模式:播放头按小节吸附到该小节起始小节线 */
+    abSelectMeasure: Int? = null,
+    /** AB 选区模式播放头下方标签 "A"/"B" */
+    abSelectLabel: String? = null,
+    /** AB 选区已按下的锚点 A 小节(拖动选 B 时固定显示 A 标记) */
+    abSelectAnchorMeasure: Int? = null,
+    /** 选区光标在换行处是否停在上一行行尾 */
+    abSelectAtRowEnd: Boolean = false,
+    /** 锚点 A 是否停在上一行行尾 */
+    abSelectAnchorAtRowEnd: Boolean = false,
     // 视口裁剪:滚动偏移 + 视口高度,用于跳过完全离屏的系统。
     scrollOffsetPx: Float = 0f,
     viewportHeightPx: Float = Float.MAX_VALUE,
@@ -153,7 +167,10 @@ fun ScoreSheet(
         //   实测:Drawing 23.0ms → 12.6ms(谱面)、再叠加键盘 → 7.7ms(详见 docs/perf-baseline.md)。
 
         // 播放头目标:用预计算 merged onsets 查表(不重算 noteStartBeats),位置每帧直接由 beat 插值。
-        val phBeat = currentBeat.toDouble()
+        // 画面拍位上限取「终点 − 0.01」:等于总拍数时找不到所在行会导致播放头消失、方块区跳动。
+        val totalBeats = score.meta.totalMeasures * com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+        val maxBeat = (totalBeats - 0.01).coerceAtLeast(0.0)
+        val phBeat = currentBeat.toDouble().coerceIn(0.0, maxBeat)
         val msPerBeat = 60000.0 / bpm.coerceAtLeast(1f)
         // 上一帧 beat(由 SideEffect 更新):识别 seek/AB 跳变与 60ms 前瞻窗口内的冻结帧。
         val prevBeatRaw = targetPlayhead.lastBeat
@@ -167,41 +184,86 @@ fun ScoreSheet(
         var newHasTarget = false
         var newSysIdx = -1
         var newTopY = 0f; var newBotY = 0f; var newW = 0f
-        if (phBeat >= 0.0 && layout.systems.isNotEmpty()) {
+        if (abSelectMeasure != null && layout.systems.isNotEmpty()) {
+            // AB 选区光标:吸附在小节线边界(0..totalMeasures),换行处区分行尾/下一行行首
+            val totalMeasures = score.meta.totalMeasures
+            val (sysIdx, barIndex) = resolveAbCursorPos(
+                layout.systems, abSelectMeasure, abSelectAtRowEnd, totalMeasures
+            )
+            if (sysIdx >= 0) {
+                newSysIdx = sysIdx
+                val sys = layout.systems[sysIdx]
+                val bl = sys.trebleLayout.barLines
+                val barIdx = barIndex.coerceIn(0, (bl.size - 1).coerceAtLeast(0))
+                val x0 = if (bl.isNotEmpty()) bl[barIdx] else sys.trebleLayout.staffLeftX
+                newHasTarget = true
+                newTargetPx = (x0 * phScale).toFloat()
+                newTopY = ((sys.yTop + sys.trebleLayout.staffTop) * phScale - endPad).toFloat()
+                newBotY = ((sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom) * phScale + endPad).toFloat()
+                newW = (sys.trebleLayout.noteHeadHalf * 2 * phScale).toFloat()
+            }
+        } else if (phBeat >= 0.0 && layout.systems.isNotEmpty()) {
             newSysIdx = layout.systems.indexOfFirst { phBeat >= it.beatStart && phBeat < it.beatEnd }
             if (newSysIdx >= 0 && newSysIdx < layout.onsets.size) {
                 val sys = layout.systems[newSysIdx]
                 val on = layout.onsets[newSysIdx]
                 val beatInSys = phBeat - sys.beatStart
-                val eps = com.musicsheet.tv.core.model.BEAT_EPS
-                // 当前锚点:最后一个 ≤ beatInSys 的 onset(合并表已按时间排序、同拍去重)。
-                var cur = -1
-                for (k in on.mergedStarts.indices) {
-                    if (on.mergedStarts[k] <= beatInSys + eps) cur = k else break
-                }
-                if (cur >= 0 && cur < on.mergedX.size) {
-                    val anchorStart = on.mergedStarts[cur]
-                    val anchorX = on.mergedX[cur]
-                    var x0 = anchorX
-                    val next = cur + 1
-                    // 播放中:离下一 onset 最后 min(提前量, 本段间隔) 时间内按 beat 线性滑向下一音,
-                    // 到 onset 那一刻正好落到新音符上。暂停/seek 跳变/冻结帧直接落锚点。
-                    if (isPlaying && !beatJumped && beatAdvanced && next < on.mergedStarts.size) {
-                        val nextStart = on.mergedStarts[next]
-                        val nextX = on.mergedX[next]
-                        val gapMs = (nextStart - anchorStart) * msPerBeat
-                        val msToNext = (nextStart - beatInSys) * msPerBeat
-                        val windowMs = minOf(PLAYHEAD_LEAD_MS, maxOf(1.0, gapMs))
-                        if (msToNext > 0 && msToNext <= windowMs) {
-                            val progress = ((windowMs - msToNext) / windowMs).coerceIn(0.0, 1.0)
-                            x0 = anchorX + (nextX - anchorX) * progress
-                        }
+                var x0: Double? = null
+                if (followMode) {
+                    // 跟弹:相邻两个 mergedStarts 之间按拍位线性插值;行尾停在最后一个音
+                    x0 = followInterpolatedX(on, beatInSys)
+                } else {
+                    val eps = com.musicsheet.tv.core.model.BEAT_EPS
+                    // 当前锚点:最后一个 ≤ beatInSys 的 onset(合并表已按时间排序、同拍去重)。
+                    var cur = -1
+                    for (k in on.mergedStarts.indices) {
+                        if (on.mergedStarts[k] <= beatInSys + eps) cur = k else break
                     }
+                    if (cur >= 0 && cur < on.mergedX.size) {
+                        val anchorStart = on.mergedStarts[cur]
+                        val anchorX = on.mergedX[cur]
+                        var x = anchorX
+                        val next = cur + 1
+                        // 播放中:离下一 onset 最后 min(提前量, 本段间隔) 时间内按 beat 线性滑向下一音,
+                        // 到 onset 那一刻正好落到新音符上。暂停/seek 跳变/冻结帧直接落锚点。
+                        if (isPlaying && !beatJumped && beatAdvanced && next < on.mergedStarts.size) {
+                            val nextStart = on.mergedStarts[next]
+                            val nextX = on.mergedX[next]
+                            val gapMs = (nextStart - anchorStart) * msPerBeat
+                            val msToNext = (nextStart - beatInSys) * msPerBeat
+                            val windowMs = minOf(PLAYHEAD_LEAD_MS, maxOf(1.0, gapMs))
+                            if (msToNext > 0 && msToNext <= windowMs) {
+                                val progress = ((windowMs - msToNext) / windowMs).coerceIn(0.0, 1.0)
+                                x = anchorX + (nextX - anchorX) * progress
+                            }
+                        }
+                        x0 = x
+                    }
+                }
+                if (x0 != null) {
                     newHasTarget = true
                     newTargetPx = (x0 * phScale).toFloat()
                     newTopY = ((sys.yTop + sys.trebleLayout.staffTop) * phScale - endPad).toFloat()
                     newBotY = ((sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom) * phScale + endPad).toFloat()
                     newW = (sys.trebleLayout.noteHeadHalf * 2 * phScale).toFloat()
+                }
+            }
+        }
+        // 伴奏细线位置(与播放头共用插值;预备拍期间调用方传 null)
+        var backingPx = Float.NaN
+        var backingTopY = 0f
+        var backingBotY = 0f
+        val backingPh = backingBeat?.toDouble()?.coerceIn(0.0, maxBeat)
+        if (backingPh != null && layout.systems.isNotEmpty()) {
+            val sysIdx = layout.systems.indexOfFirst { backingPh >= it.beatStart && backingPh < it.beatEnd }
+            if (sysIdx >= 0 && sysIdx < layout.onsets.size) {
+                val sys = layout.systems[sysIdx]
+                val on = layout.onsets[sysIdx]
+                val bx = followInterpolatedX(on, backingPh - sys.beatStart)
+                if (bx != null) {
+                    backingPx = (bx * phScale).toFloat() + bracePadPx
+                    backingTopY = ((sys.yTop + sys.trebleLayout.staffTop) * phScale).toFloat()
+                    backingBotY = ((sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom) * phScale).toFloat()
                 }
             }
         }
@@ -213,19 +275,32 @@ fun ScoreSheet(
             modifier = Modifier.width(lineWidthDp).height(with(density) { displayHeight.toInt().toDp() }),
         ) {
             val scale = (size.width / layout.width).toFloat()
-            val beat = currentBeat.toDouble()
-            val curSysIdx = if (beat > 0 && layout.systems.isNotEmpty())
-                layout.systems.indexOfFirst { beat >= it.beatStart && beat < it.beatEnd } else -1
+            val beat = phBeat
+            val curSysIdx = if (abSelectMeasure != null && layout.systems.isNotEmpty()) {
+                val total = score.meta.totalMeasures
+                resolveAbCursorPos(layout.systems, abSelectMeasure, abSelectAtRowEnd, total).first
+            } else if (beat > 0 && layout.systems.isNotEmpty()) {
+                layout.systems.indexOfFirst { beat >= it.beatStart && beat < it.beatEnd }
+            } else -1
             val bufferPx = if (layout.systems.isNotEmpty()) (layout.systems[0].height * scale).toFloat() else 0f
             // 1. 静态谱面:按 system blit ImageBitmap(alpha 按行级渐隐独立设)
             blitSystemBitmaps(bitmapCache, layout, mode, curSysIdx, bracePadPx, phScale,
-                scrollOffsetPx, viewportHeightPx, scale, bufferPx)
+                scrollOffsetPx, viewportHeightPx, scale, bufferPx, abSelection)
             // 2. AB 遮罩灰矩形(画在静态 bitmap 之上,盖住非选区小节)
             if (abSelection != null) {
                 drawAbDimOverlay(layout, abSelection, bracePadPx, scrollOffsetPx, viewportHeightPx, scale, bufferPx)
+                if (layout.systems.isNotEmpty()) {
+                    drawAbSelectionFrame(layout, abSelection, scale, bracePadPx)
+                }
             }
             // 3. AB 圆标 + seek 光标(只画一次;非每帧变但需在静态层之上)
-            if (abSelection != null && layout.systems.isNotEmpty()) {
+            if (abSelectMeasure != null) {
+                // 选区拖动中:A 是按下时的锚点边界(固定);B 是当前光标播放头(下方标签)
+                val anchor = abSelectAnchorMeasure
+                if (anchor != null && layout.systems.isNotEmpty()) {
+                    drawAbMarkAtPosition(layout, anchor, abSelectAnchorAtRowEnd, 'A', scale, bracePadPx)
+                }
+            } else if (abSelection != null && layout.systems.isNotEmpty()) {
                 drawAbMark(layout, abSelection, scale, bracePadPx)
             }
             if (seekMode && layout.systems.isNotEmpty()) {
@@ -244,6 +319,15 @@ fun ScoreSheet(
                         androidx.compose.ui.geometry.Offset(x1.toFloat(), topY.toFloat()),
                         androidx.compose.ui.geometry.Size((x2 - x1).toFloat(), (botY - topY).toFloat()))
                 }
+            }
+            // 3.5 跟弹伴奏位置细线(淡色,画在播放头下层)
+            if (!backingPx.isNaN()) {
+                drawLine(
+                    color = com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.35f),
+                    start = Offset(backingPx, backingTopY),
+                    end = Offset(backingPx, backingBotY),
+                    strokeWidth = 2f,
+                )
             }
             // 4. 播放头 + 高亮
             if (newHasTarget && newW > 0) {
@@ -283,14 +367,37 @@ fun ScoreSheet(
                 }
                 if (newSysIdx >= 0) {
                     val sys = layout.systems[newSysIdx]
-                    val beatInSys = phBeat - sys.beatStart
+                    val highlightBeat = if (abSelectMeasure != null) {
+                        abSelectMeasure.toDouble() * com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+                    } else phBeat
+                    val beatInSys = highlightBeat - sys.beatStart
                     highlightStaff(sys, sys.treblePiece, sys.trebleLayout, beatInSys, scale, offsetX = bracePadPx, alpha = 0.92f)
                     highlightStaff(sys, sys.bassPiece, sys.bassLayout, beatInSys, scale, offsetX = bracePadPx,
                         staffBaseY = sys.yTop + sys.bassTranslateY, alpha = 0.92f)
                 }
+                // AB 选区:播放头下方标出当前是 A 还是 B
+                if (abSelectLabel != null) {
+                    val cx = px
+                    val cy = newBotY + 16f
+                    val r = 9.5f
+                    drawCircle(com.musicsheet.tv.ui.theme.Accent, r, androidx.compose.ui.geometry.Offset(cx, cy))
+                    drawCircle(Color.White, r, androidx.compose.ui.geometry.Offset(cx, cy),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f))
+                    abSelectTagPaint.textSize = 11f * scale.coerceIn(0.85f, 1.4f)
+                    val fm = abSelectTagPaint.fontMetrics
+                    val baseline = cy - (fm.ascent + fm.descent) / 2f
+                    drawContext.canvas.nativeCanvas.drawText(abSelectLabel, cx, baseline, abSelectTagPaint)
+                }
             }
         }
     }
+}
+
+/** AB 选区播放头下方 A/B 标签文字 Paint */
+private val abSelectTagPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    textAlign = android.graphics.Paint.Align.CENTER
+    color = android.graphics.Color.WHITE
+    typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
 }
 
 /** blit Paint 缓存:按 alpha 桶(0-100)复用,避免每帧 new Paint。卡拉OK仅 3 档(100/48/28)。 */
@@ -314,6 +421,7 @@ private fun DrawScope.blitSystemBitmaps(
     cache: SystemBitmapCache,
     layout: ScoreSheetLayout, mode: ScoreMode, curSysIdx: Int, bracePadPx: Float, phScale: Float,
     scrollOffsetPx: Float, viewportHeightPx: Float, scale: Float, bufferPx: Float,
+    abSelection: com.musicsheet.tv.ui.practice.AbSelection?,
 ) {
     if (layout.systems.isEmpty()) return
     for ((i, sys) in layout.systems.withIndex()) {
@@ -343,13 +451,35 @@ private fun DrawScope.blitSystemBitmaps(
         // ★ dstOffset.y 用全页坐标(sys.yTop*scale),不减 scrollOffsetPx——
         //   PracticeScreen 的 verticalScroll 已处理滚动(Canvas 整体跟随),Canvas 内部用全页坐标。
         //   sysTopOnScreen(含 -scrollOffsetPx)只用于上面的视口裁剪判断。
-        val srcPaint = blitPaint(alphaBucket(sysAlpha))
-        drawContext.canvas.nativeCanvas.drawBitmap(
-            bmp.asAndroidBitmap(),
-            0f,
-            (sys.yTop * scale).toFloat(),
-            srcPaint,
-        )
+        val nc = drawContext.canvas.nativeCanvas
+        val sysTop = (sys.yTop * scale).toFloat()
+        val sysBot = ((sys.yTop + sys.height) * scale).toFloat()
+        if (abSelection == null) {
+            nc.drawBitmap(bmp.asAndroidBitmap(), 0f, sysTop, blitPaint(alphaBucket(sysAlpha)))
+        } else {
+            // 选区外半透明(类似非当前行的渐隐),选区内保持完全不透明
+            val outsideAlpha = 0.28f
+            nc.drawBitmap(bmp.asAndroidBitmap(), 0f, sysTop, blitPaint(alphaBucket(outsideAlpha)))
+            val sysStart = sys.startMeasure
+            val sysLast = sysStart + sys.measureCount - 1
+            val selStart = maxOf(abSelection.startMeasure, sysStart)
+            val selEnd = minOf(abSelection.endMeasure, sysLast)
+            if (selStart <= selEnd) {
+                val bl = sys.trebleLayout.barLines
+                if (bl.size >= 2) {
+                    val idx1 = (selStart - sysStart).coerceIn(0, bl.size - 1)
+                    val idx2 = (selEnd - sysStart + 1).coerceIn(0, bl.size - 1)
+                    val x1 = (bl[idx1] * scale).toFloat() + bracePadPx
+                    val x2 = (bl[idx2] * scale).toFloat() + bracePadPx
+                    if (x2 > x1) {
+                        val save = nc.save()
+                        nc.clipRect(x1, sysTop, x2, sysBot)
+                        nc.drawBitmap(bmp.asAndroidBitmap(), 0f, sysTop, blitPaint(100))
+                        nc.restoreToCount(save)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -369,14 +499,18 @@ private fun DrawScope.drawAbDimOverlay(
         val topY = (sys.yTop + sys.trebleLayout.staffTop) * scale
         val botY = bassOffY * scale + sys.bassLayout.staffBottom * scale
         for (mi in sys.startMeasure until sys.startMeasure + sys.measureCount) {
-            if (mi >= abSelection.startMeasure && mi <= abSelection.endMeasure) continue
             val localM = mi - sys.startMeasure
             val barIdx = localM.coerceIn(0, sys.trebleLayout.barLines.size - 2)
             val x1 = sys.trebleLayout.barLines[barIdx] * scale + bracePadPx
             val x2 = sys.trebleLayout.barLines[barIdx + 1] * scale + bracePadPx
-            drawRect(com.musicsheet.tv.ui.theme.AbDim,
+            val inSel = mi >= abSelection.startMeasure && mi <= abSelection.endMeasure
+            if (!inSel) continue
+            // 选中区域像文本选区一样亮起淡蓝底;选区外保持原样(不再压灰)
+            drawRect(
+                com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.12f),
                 androidx.compose.ui.geometry.Offset(x1.toFloat(), topY.toFloat()),
-                androidx.compose.ui.geometry.Size((x2 - x1).toFloat(), (botY - topY).toFloat()))
+                androidx.compose.ui.geometry.Size((x2 - x1).toFloat(), (botY - topY).toFloat()),
+            )
         }
     }
 }
@@ -573,6 +707,31 @@ class PlayheadState {
 
 /** 播放头提前量(ms):离下一 onset 最后 min(此值,本段间隔) 时间内线性滑向下一音。 */
 private const val PLAYHEAD_LEAD_MS = 100.0
+
+/**
+ * 跟弹用的线性插值:在相邻两个 mergedStarts 之间按拍位插值 x;行尾没有下一个音时停在最后一个音。
+ * beat 是 Float 转来,三连音拍位误差可能超过 BEAT_EPS,锚点查找用 1e-3 容差。
+ */
+private fun followInterpolatedX(on: SysOnsets, beatInSys: Double): Double? {
+    val eps = 1e-3
+    var cur = -1
+    for (k in on.mergedStarts.indices) {
+        if (on.mergedStarts[k] <= beatInSys + eps) cur = k else break
+    }
+    if (cur < 0 || cur >= on.mergedX.size) return null
+    val anchorStart = on.mergedStarts[cur]
+    val anchorX = on.mergedX[cur]
+    val next = cur + 1
+    if (next < on.mergedStarts.size && next < on.mergedX.size) {
+        val nextStart = on.mergedStarts[next]
+        val gap = nextStart - anchorStart
+        if (gap > 1e-9) {
+            val p = ((beatInSys - anchorStart) / gap).coerceIn(0.0, 1.0)
+            return anchorX + (on.mergedX[next] - anchorX) * p
+        }
+    }
+    return anchorX
+}
 
 /** 预计算谱表布局(所有系统的几何 + DrawOps) */
 fun computeSheetLayout(score: Score, lineWidth: Double): ScoreSheetLayout {
@@ -772,8 +931,8 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.highlightStaff(
 }
 
 /**
- * AB 边界标记:实心 accent 圆 + 白边 + 白字 A/B,贴选区首末行五线顶上方(对齐 makeAbMark:864-894)。
- * A 锚首小节起始线,B 锚末小节终止线。
+ * AB 边界标记:实心 accent 圆 + 白边 + 白字 A/B,贴选区首末行五线顶上方。
+ * A 在起始小节左小节线,B 在结束小节右小节线(即边界模型 [start, end+1))。
  */
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawAbMark(
     layout: ScoreSheetLayout,
@@ -781,29 +940,102 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawAbMark(
     scale: Float,
     offsetX: Float = 0f,
 ) {
+    drawAbMarkAtPosition(layout, abSelection.startMeasure, false, 'A', scale, offsetX)
+    val endSys = layout.systems.firstOrNull {
+        abSelection.endMeasure >= it.startMeasure && abSelection.endMeasure < it.startMeasure + it.measureCount
+    }
+    val endAtRowEnd = endSys != null &&
+        abSelection.endMeasure - endSys.startMeasure == endSys.measureCount - 1
+    drawAbMarkAtPosition(layout, abSelection.endMeasure + 1, endAtRowEnd, 'B', scale, offsetX)
+}
+
+/** 在指定小节线位置画 A/B 标记圆点(支持换行处的行尾位置) */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawAbMarkAtPosition(
+    layout: ScoreSheetLayout,
+    boundary: Int,
+    atRowEnd: Boolean,
+    label: Char,
+    scale: Float,
+    offsetX: Float = 0f,
+) {
+    if (layout.systems.isEmpty()) return
+    val total = layout.systems.last().startMeasure + layout.systems.last().measureCount
+    val (sysIdx, localBar) = resolveAbCursorPos(layout.systems, boundary, atRowEnd, total)
+    if (sysIdx < 0) return
     val r = 9.5f
     val markerGap = 8f
     val endPad = (layout.systems.firstOrNull()?.trebleLayout?.staffSpace?.toFloat() ?: 11.5f) * 0.95f
-    fun draw(label: Char, measureIdx: Int, barOffset: Int) {
-        val sysIdx = layout.systems.indexOfFirst { measureIdx in it.startMeasure until it.startMeasure + it.measureCount }
-        if (sysIdx < 0) return
-        val sys = layout.systems[sysIdx]
-        val local = measureIdx - sys.startMeasure
-        val bl = sys.trebleLayout.barLines
-        val barIdx = (local + barOffset).coerceIn(0, bl.size - 1)
-        val cx = (bl[barIdx] * scale).toFloat() + offsetX
-        val staffTopY = ((sys.yTop + sys.trebleLayout.staffTop) * scale).toFloat()
-        val cy = staffTopY - endPad - markerGap - r
-        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = android.graphics.Paint.Align.CENTER
-            textSize = 11f * scale
-            color = android.graphics.Color.WHITE
-            typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-        }
-        drawCircle(com.musicsheet.tv.ui.theme.Accent, r, androidx.compose.ui.geometry.Offset(cx, cy))
-        drawCircle(Color.White, r, androidx.compose.ui.geometry.Offset(cx, cy), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.8f * scale))
-        drawContext.canvas.nativeCanvas.drawText(label.toString(), cx, cy + 3.7f * scale, paint)
+    val sys = layout.systems[sysIdx]
+    val bl = sys.trebleLayout.barLines
+    val barIdx = localBar.coerceIn(0, (bl.size - 1).coerceAtLeast(0))
+    val cx = (bl[barIdx] * scale).toFloat() + offsetX
+    val staffTopY = ((sys.yTop + sys.trebleLayout.staffTop) * scale).toFloat()
+    val cy = staffTopY - endPad - markerGap - r
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = android.graphics.Paint.Align.CENTER
+        textSize = 11f * scale
+        color = android.graphics.Color.WHITE
+        typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
     }
-    draw('A', abSelection.startMeasure, 0)
-    draw('B', abSelection.endMeasure, 1)
+    drawCircle(com.musicsheet.tv.ui.theme.Accent, r, androidx.compose.ui.geometry.Offset(cx, cy))
+    drawCircle(Color.White, r, androidx.compose.ui.geometry.Offset(cx, cy), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.8f * scale))
+    drawContext.canvas.nativeCanvas.drawText(label.toString(), cx, cy + 3.7f * scale, paint)
+}
+
+/** 选区光标位置解析:全局边界 + 行尾标记 → (system 下标, 行内小节线位置) */
+private fun resolveAbCursorPos(
+    systems: List<SystemGeom>,
+    boundary: Int,
+    rowEnd: Boolean,
+    totalMeasures: Int,
+): Pair<Int, Int> {
+    if (systems.isEmpty()) return -1 to 0
+    if (rowEnd) {
+        val idx = systems.indexOfFirst { it.startMeasure + it.measureCount == boundary }
+        if (idx >= 0) return idx to systems[idx].measureCount
+    }
+    if (boundary >= totalMeasures) {
+        val idx = systems.lastIndex
+        return idx to systems[idx].measureCount
+    }
+    val idx = systems.indexOfFirst { boundary >= it.startMeasure && boundary < it.startMeasure + it.measureCount }
+    if (idx < 0) return -1 to 0
+    return idx to (boundary - systems[idx].startMeasure)
+}
+
+/** 选中范围虚线框(每个系统选中的连续小节范围各画一圈,清晰但不喧宾夺主) */
+private val abSelectDashEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(8f, 5f), 0f)
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawAbSelectionFrame(
+    layout: ScoreSheetLayout,
+    abSelection: com.musicsheet.tv.ui.practice.AbSelection,
+    scale: Float,
+    offsetX: Float = 0f,
+) {
+    for (sys in layout.systems) {
+        val sysStart = sys.startMeasure
+        val sysLast = sysStart + sys.measureCount - 1
+        val selStart = maxOf(abSelection.startMeasure, sysStart)
+        val selEnd = minOf(abSelection.endMeasure, sysLast)
+        if (selStart > selEnd) continue
+        val bl = sys.trebleLayout.barLines
+        if (bl.size < 2) continue
+        val idx1 = (selStart - sysStart).coerceIn(0, bl.size - 1)
+        val idx2 = (selEnd - sysStart + 1).coerceIn(0, bl.size - 1)
+        val x1 = (bl[idx1] * scale).toFloat() + offsetX
+        val x2 = (bl[idx2] * scale).toFloat() + offsetX
+        val topY = ((sys.yTop + sys.trebleLayout.staffTop) * scale).toFloat() - 4f
+        val botY = ((sys.yTop + sys.bassTranslateY + sys.bassLayout.staffBottom) * scale).toFloat() + 4f
+        if (x2 <= x1 || botY <= topY) continue
+        drawRoundRect(
+            color = com.musicsheet.tv.ui.theme.Accent.copy(alpha = 0.9f),
+            topLeft = androidx.compose.ui.geometry.Offset(x1, topY),
+            size = androidx.compose.ui.geometry.Size(x2 - x1, botY - topY),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(4f, 4f),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                width = 2f,
+                pathEffect = abSelectDashEffect,
+            ),
+        )
+    }
 }

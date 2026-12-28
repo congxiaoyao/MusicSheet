@@ -30,6 +30,12 @@ data class PendingNote(
     val durSec: Double,
 )
 
+/** 节拍器「嗒」声(短正弦 + 指数衰减,不用采样文件) */
+private data class PendingClick(
+    val startTimeSec: Double,
+    val accent: Boolean,
+)
+
 class SynthEngine {
     companion object {
         private const val TAG = "SynthEngine"
@@ -50,6 +56,13 @@ class SynthEngine {
         // AudioTrack 时间戳到扬声器/功放/DSP 还有一小段固有延迟;UI 可听时钟再保守滞后一点,
         // 避免播放头视觉比实际听到的声音略快(约 30~50ms)。
         private const val AUDIBLE_SINK_LAG_SEC = 0.045
+
+        // ── 节拍器「嗒」声参数 ──
+        private const val CLICK_TOTAL_SEC = 0.05
+        private const val CLICK_DECAY_SEC = 0.012
+        private const val CLICK_GAIN = 0.22
+        private const val CLICK_FREQ_NORMAL = 1050.0
+        private const val CLICK_FREQ_ACCENT = 1570.0
 
         private const val SIN_TABLE_SIZE = 4096
         private const val SIN_TABLE_MASK = SIN_TABLE_SIZE - 1
@@ -79,8 +92,12 @@ class SynthEngine {
 
     // 待播音符队列(按 startTimeSec 排序的活跃音)
     private val pending = mutableListOf<PendingNote>()
+    // 待播节拍器嗒声(与 pending 共用同一把锁)
+    private val pendingClicks = mutableListOf<PendingClick>()
     // 正在响的音(已开始,未结束):midi, startSample, durSamples, 当前样本位置
     private val active = mutableListOf<ActiveTone>()
+    // 正在响的嗒声
+    private val activeClicks = mutableListOf<ActiveClick>()
     // 轻量房间混响(Freeverb 风格 4 comb + 4 allpass,算法生成,不用采样)
     private val reverb = Reverb()
 
@@ -123,6 +140,14 @@ class SynthEngine {
             return wet
         }
     }
+
+    private class ActiveClick(
+        val startSample: Long,
+        val phaseInc: Double,
+        val totalSamples: Int,
+        var env: Double,
+        val envDecay: Double,
+    )
 
     private class ActiveTone(
         val startSample: Long,
@@ -234,7 +259,10 @@ class SynthEngine {
             tsGen = 0L
             tsFramePosition = -1L
             tsNanoTime = 0L
-            synchronized(pending) { pending.clear(); active.clear() }
+            synchronized(pending) {
+                pending.clear(); active.clear()
+                pendingClicks.clear(); activeClicks.clear()
+            }
             reverb.reset()
             val newTrack = createTrack()
             track = newTrack
@@ -311,7 +339,10 @@ class SynthEngine {
         tsGen = 0L
         tsFramePosition = -1L
         tsNanoTime = 0L
-        synchronized(pending) { pending.clear(); active.clear() }
+        synchronized(pending) {
+            pending.clear(); active.clear()
+            pendingClicks.clear(); activeClicks.clear()
+        }
         Log.i(TAG, "SynthEngine stopped")
     }
 
@@ -373,11 +404,29 @@ class SynthEngine {
         }
     }
 
+    /** 排入一个节拍器「嗒」声(startSec 是自本次 start() 起的渲染时间轴位置) */
+    fun clickOn(startSec: Double, accent: Boolean) {
+        synchronized(pending) {
+            pendingClicks.add(PendingClick(startSec, accent))
+            pendingClicks.sortBy { it.startTimeSec }
+        }
+    }
+
+    /** 清掉未播/正在播的嗒声(节拍器中途关闭时调用) */
+    fun clearClicks() {
+        synchronized(pending) {
+            pendingClicks.clear()
+            activeClicks.clear()
+        }
+    }
+
     /** 立即停止所有声 */
     fun allOff() {
         synchronized(pending) {
             pending.clear()
             active.clear()
+            pendingClicks.clear()
+            activeClicks.clear()
         }
     }
 
@@ -465,11 +514,27 @@ class SynthEngine {
                     iter.remove()
                 }
             }
+            val cIter = pendingClicks.iterator()
+            while (cIter.hasNext()) {
+                val c = cIter.next()
+                if (c.startTimeSec <= nowSec + 0.01) {
+                    val freq = if (c.accent) CLICK_FREQ_ACCENT else CLICK_FREQ_NORMAL
+                    activeClicks.add(ActiveClick(
+                        startSample = (c.startTimeSec * SAMPLE_RATE).toLong(),
+                        phaseInc = freq * SIN_TABLE_SIZE / SAMPLE_RATE,
+                        totalSamples = (CLICK_TOTAL_SEC * SAMPLE_RATE).toInt().coerceAtLeast(1),
+                        env = CLICK_GAIN,
+                        envDecay = exp(-1.0 / (CLICK_DECAY_SEC * SAMPLE_RATE)),
+                    ))
+                    cIter.remove()
+                }
+            }
         }
         // 渲染这个 block 的每个样本
         for (i in 0 until BLOCK_SAMPLES) {
             val sampleIdx = startSample + i
             var sum = 0.0
+            var clickSum = 0.0
             synchronized(pending) {
                 val ait = active.iterator()
                 while (ait.hasNext()) {
@@ -479,10 +544,21 @@ class SynthEngine {
                     if (rel >= t.totalSamples) { ait.remove(); continue }
                     sum += synthSample(t, rel.toInt())
                 }
+                val cit = activeClicks.iterator()
+                while (cit.hasNext()) {
+                    val c = cit.next()
+                    val rel = sampleIdx - c.startSample
+                    if (rel < 0) continue
+                    if (rel >= c.totalSamples) { cit.remove(); continue }
+                    val idx = ((rel * c.phaseInc).toLong() and SIN_TABLE_MASK.toLong()).toInt()
+                    clickSum += SIN_TABLE[idx] * c.env
+                    c.env *= c.envDecay
+                }
             }
             // 轻量房间混响 + 软限幅(tanh):和弦叠加不削波,同时给干声一点空间感
+            // 节拍器嗒声直接混在 tanh 之前
             val wet = reverb.process(sum)
-            val y = kotlin.math.tanh(sum + wet * REVERB_WET) * 0.95
+            val y = kotlin.math.tanh(sum + clickSum + wet * REVERB_WET) * 0.95
             val v = (y * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             buf[i] = v.toShort()
         }

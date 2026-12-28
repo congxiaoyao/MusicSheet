@@ -5,7 +5,7 @@ import com.musicsheet.tv.core.model.snapBeat
 // AB 循环状态模型 + beat 换算 —— 移植自 Web ab-panel.ts / practice-app.ts
 //
 // AB 循环:选一段 [A, B] 反复播放。到 B 点时,若有 intervalBeats 则停顿 N 拍再跳回 A,
-// 否则立即跳。interval 用 baseBpm 计时(不受 speed 影响)。
+// 否则立即跳。interval 按实际播放速度(baseBpm × speed)计时。
 
 /** AB 选区(小节级,0-based,含两端) */
 data class AbSelection(
@@ -43,13 +43,13 @@ fun shouldTriggerAbLoop(beat: Double, range: AbRange): Boolean {
 }
 
 /**
- * 计算间隔停顿的毫秒数(用 baseBpm,不受 speed 影响)。
- * intervalBeats × 60 / baseBpm × 1000。
+ * 计算间隔停顿的毫秒数。bpm 传实际播放速度(baseBpm × speed),停顿拍数与正常播放同速。
+ * intervalBeats × 60 / bpm × 1000。
  * 移植自 practice-app.ts triggerAbLoop:intervalBeats <= 0 时返回 0(立即跳)。
  */
-fun intervalDelayMs(intervalBeats: Double, baseBpm: Double): Long {
+fun intervalDelayMs(intervalBeats: Double, bpm: Double): Long {
     if (intervalBeats <= 0.0) return 0L
-    return (intervalBeats * 60.0 / baseBpm * 1000.0).toLong()
+    return (intervalBeats * 60.0 / bpm * 1000.0).toLong()
 }
 
 /** 交换选区保证 startMeasure <= endMeasure(穿越自动交换,对齐 Web updateDraggingAnchor) */

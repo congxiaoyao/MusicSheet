@@ -27,6 +27,7 @@ class UsbMidiInput(
     context: Context,
     private val onNoteOn: (Int) -> Unit,
     private val onNoteOff: (Int) -> Unit,
+    private val onConnected: () -> Unit = {},
     private val onCleared: () -> Unit = {},
 ) {
     companion object {
@@ -144,6 +145,8 @@ class UsbMidiInput(
             reader = r
             device = dev
             Log.i(TAG, "connected ${dev.deviceName} (${dev.vendorId}:${dev.productId})")
+            // 直接同步回调(connect 在主线程):确保连接时刻早于设备可能刚发出的假按键事件
+            onConnected()
         } else {
             Log.w(TAG, "failed to start reader for ${dev.deviceName}")
         }

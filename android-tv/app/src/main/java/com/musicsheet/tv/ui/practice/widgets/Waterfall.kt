@@ -73,6 +73,10 @@ fun Waterfall(
     hitY: Float,
     fingering: FingeringMode,
     key: KeySig,
+    /** 跟弹当前步已按对的原始 midi(对应方块画绿) */
+    hitMidis: Set<Int> = emptySet(),
+    /** 跟弹当前步拍位(与 hitMidis 一起匹配方块) */
+    hitStepBeat: Double? = null,
     modifier: Modifier = Modifier,
 ) {
     // 入场动画:纯 opacity(不用 transform,避免坐标读错导致方块区错位,对齐 Web commit c2b5090)
@@ -105,7 +109,8 @@ fun Waterfall(
             // 对齐 Web .pa-fall 的 overflow:hidden —— 方块只在 [当前行底 topY, 键盘顶 hitY]
             // 区域内可见;之前 Canvas 满屏没裁切,方块在行底上方也继续画,看起来像从屏幕顶端掉下来。
             clipRect(left = 0f, top = topY, right = size.width, bottom = hitY) {
-                drawWaterfall(currentBeat.toDouble(), fallNotes, range, whiteW, handFilter, topY, hitY, size.width, fingering, key)
+                drawWaterfall(currentBeat.toDouble(), fallNotes, range, whiteW, handFilter, topY, hitY, size.width, fingering, key,
+                    hitMidis, hitStepBeat)
             }
         }
     }
@@ -132,6 +137,7 @@ private fun DrawScope.drawWaterfall(
     beat: Double, notes: List<FallNote>, range: KeyRange, whiteW: Float,
     handFilter: Char, topY: Float, hitY: Float, canvasWidth: Float,
     fingering: FingeringMode, key: KeySig,
+    hitMidis: Set<Int>, hitStepBeat: Double?,
 ) {
     val totalKeysW = whiteKeysCount(range) * whiteW
     val offsetX = (canvasWidth - totalKeysW) / 2f  // 居中对齐键盘
@@ -182,12 +188,15 @@ private fun DrawScope.drawWaterfall(
         // (原实现只减 (drawW-w)/2 补偿缩放,漏了中心→左边缘的 -w/2,导致方块整体右移半个键宽)
         val drawW = w * scale
         val drawX = x - drawW / 2f
-        // 用预缓存常量 Brush(R/L 各 1),alpha 由 drawWaterfallBlock 内部 drawRoundRect(alpha=) 设。
+        val isHit = hitStepBeat != null && hitMidis.isNotEmpty() &&
+            kotlin.math.abs(n.beat - hitStepBeat) <= 1e-3 && n.midi in hitMidis
+        // 用预缓存常量 Brush(R/L/绿色各 1),alpha 由 drawWaterfallBlock 内部 drawRoundRect(alpha=) 设。
         drawWaterfallBlock(
             x = drawX, yTop = yTop, w = drawW, h = bh,
             isRight = (n.hand == 'R'),
             active = active,
             opacity = opacity * maskAlpha,
+            hit = isHit,
         )
         // 【P2-1】方块音名标签(对齐 Web .wf-note textContent = midiName(mapped)):
         //   白字 + 底部对齐 + 轻投影,cfixed 移调模式下显示的是**映射后**的音名(与琴键落点一致)。

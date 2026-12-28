@@ -13,6 +13,11 @@ import com.musicsheet.tv.data.remote.ScoreApi
 import com.musicsheet.tv.data.settings.ServerConfig
 import com.musicsheet.tv.ui.practice.controllers.Player
 import com.musicsheet.tv.ui.practice.controllers.PlayerState
+import com.musicsheet.tv.ui.practice.follow.FollowFrame
+import com.musicsheet.tv.ui.practice.follow.FollowSession
+import com.musicsheet.tv.ui.practice.follow.FollowStep
+import com.musicsheet.tv.ui.practice.follow.PlayableNote
+import com.musicsheet.tv.ui.practice.follow.buildFollowSteps
 import com.musicsheet.tv.ui.practice.widgets.HandFilter
 import com.musicsheet.tv.ui.practice.widgets.PlayState
 import com.musicsheet.tv.render.ScoreMode
@@ -36,7 +41,7 @@ data class PracticeUiState(
      */
     val currentMeasure: Int = 0,
     val handFilter: HandFilter = HandFilter.BOTH,
-    val metroOn: Boolean = true,
+    val metroOn: Boolean = false,
     val baseBpm: Int = 100,
     val speed: Float = 1.0f,
     val abState: AbState = AbState(),
@@ -51,13 +56,26 @@ data class PracticeUiState(
     val whiteW: Float = 44f,  // 键宽(影响键盘+瀑布对齐)
     val seekMode: Boolean = false,  // 谱表 seek 模式(小节光标)
     val cursorMeasure: Int = 0,  // seek 光标所在小节
-    val abGridCursor: Int = 0,  // AB 网格光标小节
-    val abGridMarking: Boolean = false,  // AB 网格标记模式
-    /** 【P1-3】AB 网格标记阶段:false=等待标 A,true=已标 A 等待标 B。显式状态机,不靠 abState.on 推断。 */
+    /** AB 选区模式:通过移动播放头 + OK 标 A/B(替代旧网格选区) */
+    val abSelecting: Boolean = false,
+    /** AB 选区阶段:false=等待标 A,true=已标 A 等待标 B */
     val abMarkingB: Boolean = false,
-    /** 【P1-3】已标定的 A 小节(等待 B 确认期间暂存)。 */
+    /** AB 选区光标所在小节线边界(0..totalMeasures,0=曲首,totalMeasures=曲尾) */
+    val abSelectMeasure: Int = 0,
+    /** 光标在换行处是停在上一行行尾(而不是下一行行首) */
+    val abSelectRowEnd: Boolean = false,
+    /** 已标定的 A 小节(等待 B 确认期间暂存) */
     val abPendingA: Int? = null,
+    /** A 锚点是否落在上一行行尾 */
+    val abPendingARowEnd: Boolean = false,
     val refreshTick: Int = 0,  // 暂停态强制刷新键盘/瀑布高亮的计数器(对齐 Web 暂停态 dispatchFrame)
+    // ── 跟弹(低频状态;逐帧拍位/按键帧走独立 flow) ──
+    val followOn: Boolean = false,
+    val followClockRunning: Boolean = false,
+    val followBackingOn: Boolean = false,  // 单手伴奏开关(持久化)
+    val midiConnected: Boolean = false,
+    val notice: String? = null,  // 顶部小卡片提示(3 秒自动消失;未检测到电子琴由界面常显)
+    val followStepBeats: List<Double> = emptyList(),  // 遥控器左右按步移动用
 )
 
 class PracticeViewModel(app: Application) : AndroidViewModel(app) {
@@ -70,6 +88,12 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
     private var currentScoreId: String? = null
     /** 左右切播放头时的"停顿 500ms 后续播"任务。 */
     private var playheadResumeJob: kotlinx.coroutines.Job? = null
+    /** AB 间隔停顿协程(进入跟弹时取消,避免到时间又启动普通播放)。 */
+    private var abPauseJob: kotlinx.coroutines.Job? = null
+    private var noticeJob: kotlinx.coroutines.Job? = null
+    /** 电子琴连接时刻(ms),连接后 1 秒内的假按键不参与判定。 */
+    private var midiConnectedAtMs: Long = 0L
+    private val followSession = FollowSession(synth)
     // wake lock:播放时防息屏(对齐 03 §4.7)
     private val wakeLock: android.os.PowerManager.WakeLock by lazy {
         val pm = getApplication<android.app.Application>().getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
@@ -87,6 +111,18 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
     private val _beat = MutableStateFlow(0f)
     val beat: StateFlow<Float> = _beat.asStateFlow()
 
+    /** 跟弹逐帧可见帧(目标键/已按绿键/淡色键/红键);空非跟弹 */
+    private val _followFrame = MutableStateFlow<FollowFrame?>(null)
+    val followFrame: StateFlow<FollowFrame?> = _followFrame.asStateFlow()
+
+    /** 伴奏细线拍位(每帧变;与顶栏状态解耦);null=不画 */
+    private val _backingBeat = MutableStateFlow<Float?>(null)
+    val backingBeat: StateFlow<Float?> = _backingBeat.asStateFlow()
+
+    /** 当前按下的原始 MIDI(跟弹/普通都维护,跟弹关闭时保持原绿色高亮) */
+    private val _pressedMidis = MutableStateFlow<Set<Int>>(emptySet())
+    val pressedMidis: StateFlow<Set<Int>> = _pressedMidis.asStateFlow()
+
     /** 当前 beat(非 Compose 路径读取用,如 AB 判定/seek)。 */
     private val currentBeat: Float get() = _beat.value
 
@@ -102,7 +138,63 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun triggerMetroPulse() {
+        _state.value = _state.value.copy(metroPulse = true)
+        // 100ms 后清除(对齐 Web PULSE_MS=100)
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(100)
+            _state.value = _state.value.copy(metroPulse = false)
+        }
+    }
+
+    private fun showNotice(msg: String, durationMs: Long = 3000L) {
+        noticeJob?.cancel()
+        _state.value = _state.value.copy(notice = msg)
+        noticeJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(durationMs)
+            if (_state.value.notice == msg) {
+                _state.value = _state.value.copy(notice = null)
+            }
+        }
+    }
+
+    private fun clearNotice() {
+        noticeJob?.cancel()
+        noticeJob = null
+        if (_state.value.notice != null) _state.value = _state.value.copy(notice = null)
+    }
+
+    private fun cancelAbPauseJob() {
+        abPauseJob?.cancel()
+        abPauseJob = null
+        if (_state.value.abPausing) {
+            _state.value = _state.value.copy(abPausing = false)
+        }
+    }
+
     init {
+        // 跟弹会话回调(所有回调都在主线程)
+        followSession.onBeat = { b -> publishBeat(b) }
+        followSession.onBackingBeat = { b -> _backingBeat.value = b?.toFloat() }
+        followSession.onFrame = { f -> _followFrame.value = f }
+        followSession.onClockRunningChanged = { r ->
+            if (_state.value.followClockRunning != r) {
+                _state.value = _state.value.copy(followClockRunning = r)
+            }
+        }
+        followSession.onNotice = { msg -> showNotice(msg) }
+        followSession.onPulse = { triggerMetroPulse() }
+
+        // AB 开启时普通播放只调度 [start, B) 内的音,避免 B 范围外/之后的音漏出来
+        player.endBeatProvider = {
+            val st = _state.value
+            val sel = st.abState.selection
+            if (st.abState.on && sel != null && st.score != null) {
+                val bpb = com.musicsheet.tv.core.model.beatsPerBar(st.score.meta.time)
+                selectionToRange(sel, bpb).b
+            } else null
+        }
+
         // 接 Player 的回调
         var lastMetroBeat = -1  // primed 守卫:首次 onTick 不脉冲(对齐 Web metronome.ts primed)
         player.onTick = fun(beat: Double) {
@@ -120,12 +212,7 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
             if (st.metroOn) {
                 val beatFloor = beat.toInt()
                 if (beatFloor != lastMetroBeat && lastMetroBeat >= 0) {
-                    _state.value = _state.value.copy(metroPulse = true)
-                    // 100ms 后清除(对齐 Web PULSE_MS=100)
-                    viewModelScope.launch {
-                        kotlinx.coroutines.delay(100)
-                        _state.value = _state.value.copy(metroPulse = false)
-                    }
+                    triggerMetroPulse()
                 }
                 lastMetroBeat = beatFloor
             }
@@ -194,7 +281,7 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun triggerAbLoop(range: AbRange) {
         val st = _state.value
-        val delayMs = intervalDelayMs(st.abState.intervalBeats, st.baseBpm.toDouble())
+        val delayMs = intervalDelayMs(st.abState.intervalBeats, st.baseBpm.toDouble() * st.speed)
         Log.i(TAG, "AB trigger: B=${range.b} interval=${st.abState.intervalBeats}拍 delayMs=$delayMs")
         if (delayMs <= 0L) {
             // 立即跳回 A
@@ -203,8 +290,9 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
             // 间隔停顿:暂停 → 延迟 → 跳回 A
             _state.value = _state.value.copy(abPausing = true)
             player.pause()
-            viewModelScope.launch {
+            abPauseJob = viewModelScope.launch {
                 kotlinx.coroutines.delay(delayMs)
+                abPauseJob = null
                 _state.value = _state.value.copy(abPausing = false)
                 seekAndDispatch(range.a)
             }
@@ -231,6 +319,19 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         }
         val newAb = st.abState.copy(on = newOn, selection = newSel)
         _state.value = _state.value.copy(abState = newAb, abPausing = false)
+        if (st.followOn) {
+            if (followSession.clockRunning) followSession.stopClock()
+            if (newOn && newSel != null) {
+                val bpb = com.musicsheet.tv.core.model.beatsPerBar(
+                    st.score?.meta?.time ?: com.musicsheet.tv.core.model.TimeSig(4, 4))
+                rebuildFollowAt(newSel.startMeasure * bpb)
+            } else {
+                rebuildFollowKeepPosition()
+            }
+            saveAb()
+            Log.i(TAG, "toggleAb(follow) on=$newOn sel=$newSel")
+            return
+        }
         // 开启时定位到 A 点(保持当前播放态)
         if (newOn && newSel != null) {
             val bpb = com.musicsheet.tv.core.model.beatsPerBar(
@@ -241,6 +342,9 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
                 publishBeat(a)
                 _state.value = _state.value.copy(refreshTick = _state.value.refreshTick + 1)
             }
+        } else if (!newOn && st.playState == PlayState.PLAYING) {
+            // 关闭 AB 时重新按整曲调度,恢复原本被 B 截掉的音
+            player.seek(player.getCurrentBeat(), true)
         }
         saveAb()
         Log.i(TAG, "toggleAb on=$newOn sel=$newSel")
@@ -251,80 +355,113 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(abPanelOpen = !_state.value.abPanelOpen)
     }
 
-    /** 用预设设选区(整曲/前半/后半)并开启循环 */
-    fun setAbPreset(preset: String) {
-        val total = _state.value.score?.meta?.totalMeasures ?: return
-        val sel = when (preset) {
-            "full" -> fullPieceSelection(total)
-            "first" -> AbSelection(0, (total / 2 - 1).coerceAtLeast(0))
-            "second" -> AbSelection((total / 2).coerceAtMost(total - 1), total - 1)
-            else -> return
+    /**
+     * 进入 AB 播放头选区模式:暂停当前播放/拍子时钟,播放头按小节吸附;
+     * 方向键按小节移动,OK 依次标 A/B,BACK 取消。
+     */
+    fun enterAbSelect() {
+        val st = _state.value
+        if (st.abSelecting || st.score == null) return
+        cancelPlayheadResume()
+        cancelAbPauseJob()
+        if (st.followOn) {
+            if (followSession.clockRunning) followSession.stopClock()
+        } else if (player.getState() == PlayerState.PLAYING) {
+            player.pause()
+            releaseWakeLock()
         }
-        _state.value = _state.value.copy(abState = _state.value.abState.copy(selection = sel, on = true), abGridMarking = false)
-        // 【P1-3】设选区后定位到 A 点(对齐 Web onAbSelectionChange L543-546)
-        val bpb = com.musicsheet.tv.core.model.beatsPerBar(
-            _state.value.score?.meta?.time ?: com.musicsheet.tv.core.model.TimeSig(4, 4))
-        val a = sel.startMeasure * bpb
-        val playing = _state.value.playState == PlayState.PLAYING
-        player.seek(a, playing)
-        if (!playing) {
-            publishBeat(a)
-                _state.value = _state.value.copy(refreshTick = _state.value.refreshTick + 1)
+        val score = st.score
+        val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+        val curBoundary = com.musicsheet.tv.core.model.measureOfBeat(currentBeatNow(), bpb)
+            .coerceIn(0, score.meta.totalMeasures)
+        _state.value = st.copy(
+            abSelecting = true,
+            abMarkingB = false,
+            abPendingA = null,
+            abPendingARowEnd = false,
+            abSelectMeasure = curBoundary,
+            abSelectRowEnd = false,
+            abPanelOpen = true,
+            seekMode = false,
+        )
+        Log.i(TAG, "enterAbSelect boundary=$curBoundary beat=${curBoundary * bpb}")
+    }
+
+    /** 选区模式移动光标到指定小节线边界(0..totalMeasures);不改变实际播放进度,也不自动播放 */
+    fun abSelectMoveTo(boundary: Int, rowEnd: Boolean = false) {
+        val st = _state.value
+        if (!st.abSelecting) return
+        val total = st.score?.meta?.totalMeasures ?: return
+        val b = boundary.coerceIn(0, total)
+        val re = rowEnd && b > 0
+        if (b != st.abSelectMeasure || re != st.abSelectRowEnd) {
+            _state.value = st.copy(abSelectMeasure = b, abSelectRowEnd = re)
+            Log.i(TAG, "abSelectMove boundary=$b rowEnd=$re")
+        }
+    }
+
+    /** 选区模式 OK:先标 A,再标 B(按播放头所在小节),完成即开启 AB 并停在 A 点(不自动播放) */
+    fun confirmAbSelect() {
+        val st = _state.value
+        if (!st.abSelecting) return
+        val score = st.score ?: return
+        val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+        val total = score.meta.totalMeasures
+        val boundary = st.abSelectMeasure.coerceIn(0, total)
+        if (!st.abMarkingB) {
+            _state.value = st.copy(
+                abPendingA = boundary,
+                abPendingARowEnd = st.abSelectRowEnd,
+                abMarkingB = true,
+            )
+            Log.i(TAG, "AB select A boundary=$boundary rowEnd=${st.abSelectRowEnd} beat=${boundary * bpb}")
+            return
+        }
+        val a = st.abPendingA ?: boundary
+        if (a == boundary) {
+            // 文本选区语义:A == B 为空选区,不允许确认
+            showNotice("选区不能为空，请移动播放头")
+            Log.i(TAG, "AB select B rejected: empty range boundary=$boundary")
+            return
+        }
+        val startBoundary = minOf(a, boundary)
+        val endBoundary = maxOf(a, boundary)
+        val sel = AbSelection(startBoundary, endBoundary - 1)
+        if (st.followOn && followSession.clockRunning) followSession.stopClock()
+        _state.value = st.copy(
+            abSelecting = false,
+            abMarkingB = false,
+            abPendingA = null,
+            abPendingARowEnd = false,
+            abSelectRowEnd = false,
+            abState = st.abState.copy(selection = sel, on = true),
+        )
+        val aBeat = sel.startMeasure * bpb
+        if (st.followOn) {
+            // 跟弹:重建选区步列表并定位到 A,但不启动拍子时钟
+            rebuildFollowAt(aBeat)
+        } else {
+            // 普通播放:停在 A 点,不自动开始播放
+            player.seek(aBeat, false)
+            publishBeat(aBeat)
+            _state.value = _state.value.copy(refreshTick = _state.value.refreshTick + 1)
         }
         saveAb()
-        Log.i(TAG, "setAbPreset $preset → $sel")
+        Log.i(TAG, "AB select B boundary=$boundary → $sel")
     }
 
-    /** 进入 AB 网格标记模式(OK 第一次标 A,第二次标 B)。
-     *  【P1-3】进入时显式重置标记阶段为"等待标 A",不再靠 abState.on 推断(反复标记会走歪)。 */
-    fun toggleAbGridMarking() {
-        val newMarking = !_state.value.abGridMarking
-        _state.value = _state.value.copy(
-            abGridMarking = newMarking,
-            abGridCursor = _state.value.cursorMeasure,
-            abMarkingB = false,   // 进入/退出都重置为等待标 A
-            abPendingA = null,
-        )
-        Log.i(TAG, "toggleAbGridMarking marking=$newMarking")
-    }
-
-    /** 网格模式下移动光标 */
-    fun moveAbGrid(delta: Int) {
-        if (!_state.value.abGridMarking) return
-        val total = _state.value.score?.meta?.totalMeasures ?: return
-        _state.value = _state.value.copy(abGridCursor = (_state.value.abGridCursor + delta).coerceIn(0, total - 1))
-    }
-
-    /**
-     * 网格模式 OK:第一次标 A,第二次标 B(归一化,开启循环)。
-     * 【P1-3】用显式状态机(abMarkingB + abPendingA)而非靠 `existing==null || !abState.on` 推断——
-     * 旧实现在"已有选区但 AB 已开"等组合下会直接跳到标 B 分支,反复进出网格时行为不可预测。
-     */
-    fun confirmAbGrid() {
+    /** 取消播放头选区(不改变已有选区) */
+    fun cancelAbSelect() {
         val st = _state.value
-        if (!st.abGridMarking) return
-        val cursor = st.abGridCursor
-        if (!st.abMarkingB) {
-            // 第一次 OK:标 A(暂不开循环,等 B 确认)
-            _state.value = st.copy(
-                abPendingA = cursor,
-                abMarkingB = true,
-                abState = st.abState.copy(selection = AbSelection(cursor, cursor), on = false),
-            )
-            Log.i(TAG, "confirmAbGrid A=$cursor (waiting B)")
-        } else {
-            // 第二次 OK:标 B(归一化 + 开循环 + 退出网格)
-            val a = st.abPendingA ?: cursor
-            val sel = normalizeSelection(AbSelection(a, cursor))
-            _state.value = st.copy(
-                abState = st.abState.copy(selection = sel, on = true),
-                abGridMarking = false,
-                abMarkingB = false,
-                abPendingA = null,
-            )
-            saveAb()
-            Log.i(TAG, "confirmAbGrid B=$cursor → $sel")
-        }
+        if (!st.abSelecting) return
+        _state.value = st.copy(
+            abSelecting = false,
+            abMarkingB = false,
+            abPendingA = null,
+            abPendingARowEnd = false,
+            abSelectRowEnd = false,
+        )
+        Log.i(TAG, "cancelAbSelect")
     }
 
     /** 持久化当前 AB 状态到 DataStore */
@@ -336,24 +473,26 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 设置 AB 选区(标记 A 点 + B 点,自动归一化) */
-    fun setAbSelection(start: Int, end: Int) {
-        val sel = normalizeSelection(AbSelection(start, end))
-        _state.value = _state.value.copy(abState = _state.value.abState.copy(selection = sel, on = true))
-        Log.i(TAG, "setAbSelection $sel")
-    }
-
     /** 设置间隔(0-8 步进 0.5) */
     fun setAbInterval(beats: Double) {
         val clamped = beats.coerceIn(0.0, 8.0)
         _state.value = _state.value.copy(abState = _state.value.abState.copy(intervalBeats = clamped))
+        if (_state.value.followOn) followSession.setCountInBeats(clamped)
         saveAb()
         Log.i(TAG, "setAbInterval $clamped")
     }
 
     /** 清除 AB 选区(关循环+清选区) */
     fun clearAbSelection() {
+        val wasOn = _state.value.abState.on
         _state.value = _state.value.copy(abState = AbState(on = false, selection = null, intervalBeats = _state.value.abState.intervalBeats))
+        if (_state.value.followOn) {
+            if (followSession.clockRunning) followSession.stopClock()
+            rebuildFollowKeepPosition()
+        } else if (wasOn && _state.value.playState == PlayState.PLAYING) {
+            // AB 关闭后恢复整曲调度
+            player.seek(player.getCurrentBeat(), true)
+        }
         saveAb()
         Log.i(TAG, "clearAbSelection")
     }
@@ -384,7 +523,9 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
             com.musicsheet.tv.data.settings.PracticePrefs.saveBaseBpm(getApplication(), clamped)
             if (sid != null) com.musicsheet.tv.data.settings.PracticePrefs.saveBpm(getApplication(), sid, clamped)
         }
-        if (_state.value.playState == PlayState.PLAYING) {
+        if (_state.value.followOn) {
+            followSession.updateTiming(60.0 / effectiveBpm)
+        } else if (_state.value.playState == PlayState.PLAYING) {
             player.seek(player.getCurrentBeat(), true)
         }
         Log.i(TAG, "setBaseBpm=$clamped effectiveBpm=$effectiveBpm")
@@ -460,13 +601,19 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         val eps = com.musicsheet.tv.core.model.BEAT_EPS
         val b = beat.coerceIn(0.0, (totalBeats - eps).coerceAtLeast(0.0))
         val sel = st.abState.selection
-        if (st.abState.on && sel != null) {
+        if (!st.abSelecting && st.abState.on && sel != null) {
             val a = sel.startMeasure * bpb
             val z = (sel.endMeasure + 1) * bpb
             if (b < a - eps || b >= z - eps) {
                 Log.i(TAG, "seekByPlayhead rejected outside AB: b=$b range=[$a,$z)")
                 return
             }
+        }
+        if (st.followOn) {
+            cancelPlayheadResume()
+            followSession.seekTo(b, anchorBoundary = false)
+            Log.i(TAG, "seekByPlayhead(follow) b=$b")
+            return
         }
         val pendingResume = playheadResumeJob?.isActive == true
         val wasPlaying = st.playState == PlayState.PLAYING || pendingResume
@@ -512,13 +659,19 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         val beat = st.cursorMeasure * bpb
         // AB 开 + 有选区 且 目标落在选区外 → 整个 seek 无效(仅退出 seek 模式)
         val sel = st.abState.selection
-        if (st.abState.on && sel != null &&
+        if (!st.abSelecting && st.abState.on && sel != null &&
             (st.cursorMeasure < sel.startMeasure || st.cursorMeasure > sel.endMeasure)) {
             _state.value = st.copy(seekMode = false)
             Log.i(TAG, "confirmSeek rejected: measure=${st.cursorMeasure} outside AB [${sel.startMeasure},${sel.endMeasure}]")
             return
         }
         _state.value = st.copy(seekMode = false)
+        if (st.followOn) {
+            cancelPlayheadResume()
+            followSession.seekTo(beat, anchorBoundary = true)
+            Log.i(TAG, "confirmSeek(follow) measure=${st.cursorMeasure} beat=$beat")
+            return
+        }
         player.seek(beat, st.playState == PlayState.PLAYING)
         // 暂停态立即更新 beat
         if (st.playState != PlayState.PLAYING) {
@@ -529,6 +682,11 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun load(scoreId: String) {
+        cancelPlayheadResume()
+        cancelAbPauseJob()
+        if (_state.value.followOn) closeFollow(syncPlayer = true)
+        _followFrame.value = null
+        _backingBeat.value = null
         viewModelScope.launch {
             currentScoreId = scoreId
             _state.value = _state.value.copy(loading = true, error = null)
@@ -564,13 +722,25 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
                 } ?: HandFilter.BOTH
                 _state.value = _state.value.copy(
                     baseBpm = bpm,
-                    metroOn = prefs?.metroOn ?: true,
+                    metroOn = prefs?.metroOn ?: false,
                     scoreMode = mode,
                     keyLabels = labels,
                     fingering = fing,
                     handFilter = hf,
                     whiteW = (prefs?.whiteW ?: 44f).coerceIn(16f, 80f),
                     scoreWidthDp = (prefs?.scoreWidth ?: 900).coerceIn(640, 1056),
+                    followOn = false,
+                    followClockRunning = false,
+                    followBackingOn = prefs?.followBacking ?: false,
+                    notice = null,
+                    followStepBeats = emptyList(),
+                    abPausing = false,
+                    abSelecting = false,
+                    abMarkingB = false,
+                    abPendingA = null,
+                    abPendingARowEnd = false,
+                    abSelectMeasure = 0,
+                    abSelectRowEnd = false,
                 )
                 // 读每曲 AB 状态
                 val abStr = runCatching {
@@ -589,6 +759,16 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
                 val bassP = rangeToPiece(score, 0, score.meta.totalMeasures, ActiveStaff.BASS)
                 player.setScore(trebleP, bassP)
                 player.setBpm(bpm.toDouble() * _state.value.speed)
+                player.setMetro(_state.value.metroOn)
+                // 载入时若 AB 循环已保存为开启,直接定位到 A 点,保证谱面/播放头落在选区内
+                val loadedAb = _state.value.abState
+                if (loadedAb.on && loadedAb.selection != null) {
+                    val bpbLoaded = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+                    val aLoaded = selectionToRange(loadedAb.selection, bpbLoaded).a
+                    player.seek(aLoaded, false)
+                    publishBeat(aLoaded)
+                    _state.value = _state.value.copy(refreshTick = _state.value.refreshTick + 1)
+                }
                 Log.i(TAG, "loaded scoreId=$scoreId totalBeats=${player.getTotalBeats()} bpm=$bpm mode=$mode")
             } catch (e: Exception) {
                 Log.e(TAG, "load failed", e)
@@ -598,20 +778,75 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun togglePlay() {
+        val st = _state.value
+        if (st.abSelecting) return
         cancelPlayheadResume()
-        val cur = _state.value.playState
+        if (st.followOn) {
+            if (st.followClockRunning) {
+                Log.i(TAG, "togglePlay(follow) stop clock, beat=${currentBeat}")
+                followSession.stopClock()
+                return
+            }
+            val single = st.handFilter != HandFilter.BOTH
+            val backingAvailable = st.followBackingOn && single
+            val metroAvailable = st.metroOn
+            if (!backingAvailable && !metroAvailable) {
+                // 双手:提示打开节拍器;单手:不强制开伴奏,没有可播放的声音源时直接不启动
+                // (单手跟弹本身不依赖伴奏,直接按键即可推播放头,或只开节拍器)
+                if (!single) showNotice("请先打开节拍器")
+                return
+            }
+            if (st.followStepBeats.isEmpty()) {
+                showNotice("这一段没有要弹的音")
+                return
+            }
+            // AB 开启且当前不在选区内(或已弹完):点播放直接跳到 A 点开始
+            val abRangeFollow = if (st.abState.on && st.abState.selection != null && st.score != null) {
+                val bpb = com.musicsheet.tv.core.model.beatsPerBar(st.score.meta.time)
+                selectionToRange(st.abState.selection!!, bpb)
+            } else null
+            if (abRangeFollow != null) {
+                val cur = followSession.currentStepBeat()
+                if (cur < abRangeFollow.a - 1e-3 || cur >= abRangeFollow.b - 1e-3 || followSession.isFinished()) {
+                    val aBeat = abRangeFollow.a
+                    rebuildFollowAt(aBeat)
+                    followSession.seekTo(aBeat, anchorBoundary = true)
+                }
+            }
+            val ok = if (backingAvailable) followSession.startBacking() else followSession.startMetroOnly()
+            if (!ok) {
+                showNotice("这一段没有要弹的音")
+                return
+            }
+            acquireWakeLock()
+            return
+        }
+        val cur = st.playState
         Log.i(TAG, "togglePlay from $cur, beat=${currentBeat}")
+        // AB 开启且当前位置在选区外:直接跳到 A 点开始播
+        val abRange = if (st.abState.on && st.abState.selection != null && st.score != null) {
+            val bpb = com.musicsheet.tv.core.model.beatsPerBar(st.score.meta.time)
+            selectionToRange(st.abState.selection!!, bpb)
+        } else null
+        fun insideAb(beat: Double): Boolean =
+            abRange == null || (beat >= abRange.a - 1e-3 && beat < abRange.b - 1e-3)
         when (cur) {
             PlayState.PLAYING -> {
                 player.pause()
                 releaseWakeLock()
             }
             PlayState.STOPPED -> {
-                player.playFrom(0.0)
+                val startBeat = if (abRange != null && !insideAb(0.0)) abRange.a else 0.0
+                player.playFrom(startBeat)
                 acquireWakeLock()
             }
             PlayState.PAUSED -> {
-                player.resume()
+                val beat = currentBeatNow()
+                if (abRange != null && !insideAb(beat)) {
+                    player.seek(abRange.a, true)
+                } else {
+                    player.resume()
+                }
                 acquireWakeLock()
             }
         }
@@ -625,14 +860,27 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setHandFilter(hf: HandFilter) {
+        val wasFollow = _state.value.followOn
+        val pos = if (wasFollow) followSession.currentStepBeat() else 0.0
+        if (wasFollow && followSession.clockRunning) followSession.stopClock()
         // 切手过滤:递增 refreshTick 触发 activeKeys 重算(对齐 Web onHand 暂停态 dispatchFrame,防残留高亮)
         _state.value = _state.value.copy(handFilter = hf, refreshTick = _state.value.refreshTick + 1)
+        if (wasFollow) {
+            // 切手:重建步列表,留在当前位置
+            val st = _state.value
+            val steps = buildFollowSteps(player.playableNotes(), handChar(hf), followRange(st))
+            applyFollowConfig(st, steps)
+            followSession.positionAt(pos, anchorBoundary = false, keepAnchor = true)
+            if (steps.isEmpty()) showNotice("这一段没有要弹的音")
+        }
         // 【P1-4】持久化(saveHandFilter 旧实现已定义但从未被调用,属死代码)
         viewModelScope.launch { com.musicsheet.tv.data.settings.PracticePrefs.saveHandFilter(getApplication(), hf.name) }
     }
     fun toggleMetro() {
         val newOn = !_state.value.metroOn
         _state.value = _state.value.copy(metroOn = newOn)
+        player.setMetro(newOn)
+        if (_state.value.followOn) followSession.setMetroOn(newOn)
         viewModelScope.launch { com.musicsheet.tv.data.settings.PracticePrefs.saveMetro(getApplication(), newOn) }
     }
 
@@ -643,14 +891,242 @@ class PracticeViewModel(app: Application) : AndroidViewModel(app) {
         val effectiveBpm = _state.value.baseBpm.toDouble() * clamped
         player.setBpm(effectiveBpm)
         Log.i(TAG, "setSpeed=$clamped effectiveBpm=$effectiveBpm")
-        // 播放中变更 speed:从当前位置重新调度(对齐 Web practice-app.ts:584-587)
-        if (_state.value.playState == PlayState.PLAYING) {
+        if (_state.value.followOn) {
+            followSession.updateTiming(60.0 / effectiveBpm)
+        } else if (_state.value.playState == PlayState.PLAYING) {
+            // 播放中变更 speed:从当前位置重新调度(对齐 Web practice-app.ts:584-587)
             player.seek(player.getCurrentBeat(), true)
         }
     }
 
+    // ── 跟弹开关 / 单手伴奏 / MIDI ─────────────────────────────
+
+    private fun handChar(hf: HandFilter): Char = when (hf) {
+        HandFilter.BOTH -> 'B'
+        HandFilter.RIGHT -> 'R'
+        HandFilter.LEFT -> 'L'
+    }
+
+    private fun followRange(st: PracticeUiState): AbRange? {
+        if (!st.abState.on) return null
+        val sel = st.abState.selection ?: return null
+        val score = st.score ?: return null
+        val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+        return selectionToRange(sel, bpb)
+    }
+
+    private fun isBarBoundary(beat: Double, bpb: Double): Boolean {
+        if (bpb <= 0.0) return false
+        val k = Math.round(beat / bpb)
+        return kotlin.math.abs(beat - k * bpb) <= 1e-3
+    }
+
+    private fun applyFollowConfig(st: PracticeUiState, steps: List<FollowStep>) {
+        val score = st.score ?: return
+        val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+        val totalBeats = score.meta.totalMeasures * bpb
+        val range = followRange(st)
+        val backingHand = when (st.handFilter) {
+            HandFilter.RIGHT -> 'L'
+            HandFilter.LEFT -> 'R'
+            HandFilter.BOTH -> null
+        }
+        val all = player.playableNotes()
+        val backingNotes = if (backingHand != null) all.filter { it.hand == backingHand } else emptyList()
+        val spb = 60.0 / (st.baseBpm.toDouble() * st.speed)
+        followSession.configure(
+            steps = steps,
+            allNotes = all,
+            backingNotes = backingNotes,
+            userHandFilter = handChar(st.handFilter),
+            beatsPerBar = bpb,
+            totalBeats = totalBeats,
+            countInBeats = st.abState.intervalBeats,
+            abRange = range,
+            spb = spb,
+            metroOn = st.metroOn,
+        )
+        _state.value = _state.value.copy(followStepBeats = steps.map { it.beat })
+    }
+
+    private fun rebuildFollowAt(beat: Double) {
+        val st = _state.value
+        val steps = buildFollowSteps(player.playableNotes(), handChar(st.handFilter), followRange(st))
+        applyFollowConfig(st, steps)
+        followSession.positionAt(beat, anchorBoundary = true, keepAnchor = false)
+        if (steps.isEmpty()) showNotice("这一段没有要弹的音")
+    }
+
+    private fun rebuildFollowKeepPosition() {
+        val st = _state.value
+        val pos = followSession.currentStepBeat()
+        val steps = buildFollowSteps(player.playableNotes(), handChar(st.handFilter), followRange(st))
+        applyFollowConfig(st, steps)
+        followSession.positionAt(pos, anchorBoundary = false, keepAnchor = true)
+        if (steps.isEmpty()) showNotice("这一段没有要弹的音")
+    }
+
+    fun toggleFollow() {
+        cancelPlayheadResume()
+        cancelAbPauseJob()
+        if (_state.value.followOn) {
+            closeFollow(syncPlayer = true)
+            Log.i(TAG, "follow off")
+            return
+        }
+        val st = _state.value
+        val score = st.score ?: return
+        val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+        val wasPlaying = player.getState() == PlayerState.PLAYING
+        val rawStart = if (wasPlaying) player.getCurrentBeat() else currentBeat.toDouble()
+        val abRangeOpen = followRange(st)
+        val startBeat = if (abRangeOpen != null &&
+            (rawStart < abRangeOpen.a - 1e-3 || rawStart >= abRangeOpen.b - 1e-3)) {
+            abRangeOpen.a
+        } else rawStart
+        if (wasPlaying) player.pause()
+        _state.value = st.copy(
+            followOn = true,
+            followClockRunning = false,
+            abPausing = false,
+            notice = null,
+        )
+        val steps = buildFollowSteps(player.playableNotes(), handChar(st.handFilter), followRange(_state.value))
+        applyFollowConfig(_state.value, steps)
+        val anchor = isBarBoundary(startBeat, bpb)
+        followSession.start(startBeat, anchorBoundary = anchor)
+        acquireWakeLock()
+        if (steps.isEmpty()) showNotice("这一段没有要弹的音")
+        Log.i(TAG, "follow on startBeat=$startBeat steps=${steps.size} anchorBoundary=$anchor")
+    }
+
+    private fun closeFollow(syncPlayer: Boolean) {
+        if (!_state.value.followOn) {
+            _followFrame.value = null
+            _backingBeat.value = null
+            return
+        }
+        cancelPlayheadResume()
+        cancelAbPauseJob()
+        val beat = followSession.currentStepBeat()
+        followSession.exit()
+        _followFrame.value = null
+        _backingBeat.value = null
+        _state.value = _state.value.copy(
+            followOn = false,
+            followClockRunning = false,
+            notice = null,
+            abPausing = false,
+            followStepBeats = emptyList(),
+        )
+        releaseWakeLock()
+        if (syncPlayer) {
+            val st = _state.value
+            val score = st.score
+            if (score != null) {
+                val bpb = com.musicsheet.tv.core.model.beatsPerBar(score.meta.time)
+                val total = score.meta.totalMeasures * bpb
+                var target = beat.coerceIn(0.0, (total - com.musicsheet.tv.core.model.BEAT_EPS).coerceAtLeast(0.0))
+                val sel = st.abState.selection
+                if (st.abState.on && sel != null) {
+                    val b = selectionToRange(sel, bpb).b
+                    if (target >= b - com.musicsheet.tv.core.model.BEAT_EPS) {
+                        target = (b - 1e-3).coerceAtLeast(0.0)
+                    }
+                }
+                player.seek(target, false)
+                publishBeat(target)
+                _state.value = _state.value.copy(refreshTick = _state.value.refreshTick + 1)
+                Log.i(TAG, "follow close sync player beat=$target")
+            }
+        }
+    }
+
+    /** 离开练琴页:ViewModel 会复用,必须关闭跟弹并停时钟/清理 MIDI 残留 */
+    fun onLeavePracticePage() {
+        cancelPlayheadResume()
+        cancelAbPauseJob()
+        if (_state.value.abSelecting) cancelAbSelect()
+        if (_state.value.followOn) closeFollow(syncPlayer = true)
+        // 离开练琴页时普通播放也必须停掉,避免回到曲库后后台继续出声/AB 循环
+        if (player.getState() == PlayerState.PLAYING) {
+            Log.i(TAG, "leave practice: pause playback beat=${player.getCurrentBeat()}")
+            player.pause()
+        }
+        releaseWakeLock()
+        _pressedMidis.value = emptySet()
+        _followFrame.value = null
+        _backingBeat.value = null
+        if (_state.value.midiConnected) {
+            _state.value = _state.value.copy(midiConnected = false)
+        }
+        followSession.exit()
+    }
+
+    fun toggleBacking() {
+        val st = _state.value
+        if (!st.followOn || st.handFilter == HandFilter.BOTH) return
+        val newOn = !st.followBackingOn
+        _state.value = st.copy(followBackingOn = newOn)
+        if (followSession.clockRunning) followSession.stopClock()
+        viewModelScope.launch {
+            com.musicsheet.tv.data.settings.PracticePrefs.saveFollowBacking(getApplication(), newOn)
+        }
+        Log.i(TAG, "followBacking=$newOn")
+    }
+
+    fun onMidiConnected() {
+        midiConnectedAtMs = System.nanoTime() / 1_000_000L
+        _state.value = _state.value.copy(midiConnected = true)
+        Log.i(TAG, "midi connected")
+    }
+
+    fun onMidiDisconnected() {
+        _state.value = _state.value.copy(midiConnected = false)
+        _pressedMidis.value = emptySet()
+        if (_state.value.followOn) {
+            // 中途拔琴:拍子时钟停下,播放头留在原地
+            if (_state.value.followClockRunning) followSession.stopClock()
+            followSession.clearTransient()
+        }
+        Log.i(TAG, "midi disconnected")
+    }
+
+    fun onMidiNoteOn(midi: Int) {
+        _pressedMidis.value = _pressedMidis.value + midi
+        val st = _state.value
+        if (!st.followOn || st.abSelecting) return
+        val now = System.nanoTime() / 1_000_000L
+        // 琴刚连上时会自己发几组假的 C4 按键:连接后 1 秒内不参与判定
+        if (midiConnectedAtMs > 0L && now - midiConnectedAtMs < 1000L) return
+        followSession.onNoteOn(midi, now)
+    }
+
+    fun onMidiNoteOff(midi: Int) {
+        _pressedMidis.value = _pressedMidis.value - midi
+        if (_state.value.followOn) {
+            followSession.onNoteOff(midi, System.nanoTime() / 1_000_000L)
+        }
+    }
+
+    /** RemoteControl 调试:模拟一次按键(走与真实 MIDI 完全相同的入口),约 100ms 后松开 */
+    fun simulateNote(midi: Int) {
+        onMidiNoteOn(midi)
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(100)
+            onMidiNoteOff(midi)
+        }
+    }
+
+    /** 跟弹时当前待按步的拍位(遥控器左右按步移动用) */
+    fun followStepBeatNow(): Double = followSession.currentStepBeat()
+
     override fun onCleared() {
         super.onCleared()
+        cancelPlayheadResume()
+        cancelAbPauseJob()
+        noticeJob?.cancel()
+        followSession.exit()
         releaseWakeLock()
         player.stop()
         synth.stop()

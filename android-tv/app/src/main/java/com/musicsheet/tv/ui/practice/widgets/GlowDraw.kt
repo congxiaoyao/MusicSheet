@@ -34,6 +34,12 @@ private const val WF_ACTIVE_DROP_DY = 7f
 private const val WF_ACTIVE_DROP_ALPHA_R = 0.20f
 private const val WF_ACTIVE_DROP_ALPHA_L = 0.19f
 
+// 跟弹按对后的绿色方块
+private val HitBlockBrush = Brush.verticalGradient(
+    0f to Color(0xFFB7ECD6), 0.65f to Color(0xFF36A483), 1f to Color(0xFF1E735A))
+private val HitBlockStrong = Color(0xFF1E735A)
+private val HitBlockBase = Color(0xFF36A483)
+
 // ── 琴键 inset 阴影常量(对齐 keyboard.css:135-156)──
 // 白键 glow 顶内凹
 private const val KW_TOP_INSET_H = 10f            // inset 0 5px 10px → 高 10px 渐变
@@ -97,14 +103,25 @@ internal fun DrawScope.drawDropShadow(
 fun DrawScope.drawWaterfallBlock(
     x: Float, yTop: Float, w: Float, h: Float,
     isRight: Boolean, active: Boolean, opacity: Float,
+    hit: Boolean = false,
 ) {
     val cornerR = androidx.compose.ui.geometry.CornerRadius(6f, 2f)
-    val strongColor = if (isRight) com.musicsheet.tv.ui.theme.HandRightStrong
-        else com.musicsheet.tv.ui.theme.HandLeftStrong
-    val baseColor = if (isRight) com.musicsheet.tv.ui.theme.HandRight
-        else com.musicsheet.tv.ui.theme.HandLeft
-    // 用预缓存常量 Brush(R/L 各 1),避免每帧每方块 new Brush.verticalGradient。
-    val gradient = if (isRight) RightBlockBrush else LeftBlockBrush
+    val strongColor = when {
+        hit -> HitBlockStrong
+        isRight -> com.musicsheet.tv.ui.theme.HandRightStrong
+        else -> com.musicsheet.tv.ui.theme.HandLeftStrong
+    }
+    val baseColor = when {
+        hit -> HitBlockBase
+        isRight -> com.musicsheet.tv.ui.theme.HandRight
+        else -> com.musicsheet.tv.ui.theme.HandLeft
+    }
+    // 用预缓存常量 Brush(R/L/绿色各 1),避免每帧每方块 new Brush.verticalGradient。
+    val gradient = when {
+        hit -> HitBlockBrush
+        isRight -> RightBlockBrush
+        else -> LeftBlockBrush
+    }
 
     // ① outer drop 投影(手画多层圆角矩形,替代 setShadowLayer——硬件加速下后者被丢弃)
     val dropBlur = if (active) WF_ACTIVE_DROP_BLUR else WF_DROP_BLUR

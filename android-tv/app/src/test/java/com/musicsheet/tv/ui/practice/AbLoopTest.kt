@@ -54,21 +54,21 @@ class AbLoopTest {
         assertFalse(shouldTriggerAbLoop(2.0, r))
     }
 
-    // ── intervalDelayMs(间隔计时,用 baseBpm 不受 speed) ────────
+    // ── intervalDelayMs(间隔计时,用实际播放 BPM = baseBpm × speed) ────────
 
     @Test fun intervalDelay_zero() {
         assertEquals(0L, intervalDelayMs(0.0, 100.0))
     }
 
     @Test fun intervalDelay_basic() {
-        // 2 拍, baseBpm=100: 2 × 60/100 × 1000 = 1200ms
+        // 2 拍, 实际 bpm=100: 2 × 60/100 × 1000 = 1200ms
         assertEquals(1200L, intervalDelayMs(2.0, 100.0))
     }
 
-    @Test fun intervalDelay_usesBaseBpmNotSpeed() {
-        // 即使实际播放 speed=2x(bpm=200),间隔仍按 baseBpm=100 算
-        // 4 拍 baseBpm=100: 4×60/100×1000=2400ms(不是 1200ms)
-        assertEquals(2400L, intervalDelayMs(4.0, 100.0))
+    @Test fun intervalDelay_usesEffectiveBpmWithSpeed() {
+        // 调用方传 baseBpm × speed;speed=2x 且 baseBpm=100 → 实际 bpm=200
+        // 4 拍: 4×60/200×1000=1200ms(而不是按 baseBpm 算的 2400ms)
+        assertEquals(1200L, intervalDelayMs(4.0, 200.0))
     }
 
     @Test fun intervalDelay_halfBeat() {

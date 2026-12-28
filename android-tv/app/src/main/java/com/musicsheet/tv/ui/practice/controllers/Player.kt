@@ -8,6 +8,7 @@ import com.musicsheet.tv.core.model.Piece
 import com.musicsheet.tv.core.model.durationBeats
 import com.musicsheet.tv.core.model.noteStartBeats
 import com.musicsheet.tv.core.model.totalBeatsOf
+import com.musicsheet.tv.ui.practice.follow.PlayableNote
 import kotlin.math.max
 import kotlin.math.min
 
@@ -35,6 +36,8 @@ class Player(private val synth: SynthEngine) {
     private var bpb: Double = 4.0
 
     private var bpm: Double = 100.0
+    private var metroOn: Boolean = false
+    private val clickScheduler = MetronomeClickScheduler()
     private var startBeat: Double = 0.0
     /** beat=0 对应的 synth 渲染时间轴位置(与 audibleTimeSec 同为"渲染样本时间"口径)。 */
     private var originSynthTime: Double = 0.0
@@ -43,6 +46,8 @@ class Player(private val synth: SynthEngine) {
     /** 每帧回调(beat 当前位置) */
     var onTick: ((Double) -> Unit)? = null
     var onStateChange: ((PlayerState) -> Unit)? = null
+    /** AB 开启时返回终点 B 的拍位(半开区间);null=整曲播放 */
+    var endBeatProvider: (() -> Double?)? = null
 
     /** tickGen 守卫 ★:每次 playFrom 自增,旧的循环检测 gen 不匹配就停,防 AB seek 残留 */
     private val tickGen = java.util.concurrent.atomic.AtomicLong(0)
@@ -65,13 +70,44 @@ class Player(private val synth: SynthEngine) {
     fun getTotalBeats() = totalBeats
     fun getStartBeat() = startBeat
 
+    /** 节拍器声音开关(与跟弹共用一套节拍器规则) */
+    fun setMetro(on: Boolean) {
+        metroOn = on
+        clickScheduler.setMetroOn(on)
+        synth.clearClicks()
+        if (state == PlayerState.PLAYING) {
+            clickScheduler.resyncAfter(getCurrentBeat())
+            scheduleClicks()
+        }
+    }
+
+    /** 导出可弹音符(与 playFrom 相同的过滤:非休止、未被延音线并掉);延音线逻辑只保留这一份 */
+    fun playableNotes(): List<PlayableNote> {
+        val out = ArrayList<PlayableNote>()
+        for (e in schedule) {
+            val notes = if (e.staff == ActiveStaff.TREBLE) treble else bass
+            val n = notes.getOrNull(e.index) ?: continue
+            if (n.midi == null || e.voiceBeats <= 0) continue
+            out.add(PlayableNote(
+                midi = n.midi,
+                hand = if (e.staff == ActiveStaff.TREBLE) 'R' else 'L',
+                startBeat = e.startBeat,
+                endBeat = e.startBeat + e.voiceBeats,
+                note = n,
+            ))
+        }
+        return out
+    }
+
     /** 当前 beat(可听音频时钟驱动:对齐扬声器实际出声,而非墙钟渲染时间) */
     fun getCurrentBeat(): Double {
         if (state != PlayerState.PLAYING) return startBeat
         val secPerBeat = 60.0 / bpm
         val elapsed = synth.audibleTimeSec() - originSynthTime
         // ★ Math.max 防 look-ahead 期间 UI 倒退
-        return max(startBeat, elapsed / secPerBeat)
+        val raw = max(startBeat, elapsed / secPerBeat)
+        val limit = endBeatProvider?.invoke()
+        return if (limit != null) min(raw, limit) else raw
     }
 
     /** 从指定 beat 开始播放 */
@@ -81,6 +117,7 @@ class Player(private val synth: SynthEngine) {
         synth.stop()
         synth.start()
         startBeat = max(0.0, min(requestedBeat, totalBeats))
+        val endLimit = endBeatProvider?.invoke()
         val secPerBeat = 60.0 / bpm
         // 音频调度用渲染时钟(墙钟/PCM 样本时间);UI 的 getCurrentBeat 用 audibleTimeSec()。
         // 60ms look-ahead 缓冲
@@ -98,7 +135,9 @@ class Player(private val synth: SynthEngine) {
             if (n.midi == null || e.voiceBeats <= 0) continue  // 休止或 tie 静默
             // 该音实际起止(被 seek 切开的从 startBeat 补发剩余)
             val audibleStartBeat = max(e.startBeat, startBeat)
-            val audibleEndBeat = e.endBeat
+            // AB 区间外(起点 >= B)的音不调度,避免 AB 结束时漏出范围外的音
+            if (endLimit != null && audibleStartBeat >= endLimit - com.musicsheet.tv.core.model.BEAT_EPS) continue
+            val audibleEndBeat = if (endLimit != null) min(e.endBeat, endLimit) else e.endBeat
             val noteStartSec = (audibleStartBeat - startBeat) * secPerBeat
             val noteDurSec = (audibleEndBeat - audibleStartBeat) * secPerBeat
             if (noteDurSec > 0.01) {
@@ -107,6 +146,16 @@ class Player(private val synth: SynthEngine) {
         }
         state = PlayerState.PLAYING
         onStateChange?.invoke(state)
+        // 节拍器声音:重设滚动调度并立刻排一次(否则第一拍可能来不及)
+        clickScheduler.reset(
+            startBeat = startBeat,
+            countIn = 0.0,
+            endBeat = endLimit ?: totalBeats,
+            secPerBeat = secPerBeat,
+            beatsPerBar = bpb,
+            metroOn = metroOn,
+        )
+        scheduleClicks()
         // 启动 tick 循环(新 gen)
         val gen = tickGen.incrementAndGet()
         startTickLoop(gen)
@@ -129,6 +178,7 @@ class Player(private val synth: SynthEngine) {
             override fun doFrame(frameTimeNanos: Long) {
                 if (gen != tickGen.get()) return  // ★ 旧循环停止
                 if (state != PlayerState.PLAYING) return
+                scheduleClicks()
                 val beat = getCurrentBeat()
                 onTick?.invoke(beat)
                 // ★ onTick 回调里可能已经重启了播放(AB 到 B 点 → seek(A, andPlay=true) → playFrom
@@ -147,6 +197,13 @@ class Player(private val synth: SynthEngine) {
             }
         }
         choreographer.postFrameCallback(callback)
+    }
+
+    /** 把未来 0.5 秒内的整数拍排入节拍器嗒声 */
+    private fun scheduleClicks() {
+        clickScheduler.schedule(synth.renderTimeSec()) { startSec, accent, _ ->
+            synth.clickOn(startSec, accent)
+        }
     }
 
     fun pause() {

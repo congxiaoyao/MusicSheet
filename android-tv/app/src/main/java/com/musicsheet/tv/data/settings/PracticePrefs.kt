@@ -26,29 +26,32 @@ object PracticePrefs {
     private val KEY_KEY_LABELS = stringPreferencesKey("key_labels")
     private val KEY_FINGERING = stringPreferencesKey("fingering")
     private val KEY_SCORE_WIDTH = intPreferencesKey("score_width")
+    private val KEY_FOLLOW_BACKING = booleanPreferencesKey("follow_backing")
 
     data class GlobalPrefs(
         val baseBpm: Int = 100,
-        val metroOn: Boolean = true,
+        val metroOn: Boolean = false,
         val scoreMode: String = "STAFF",
         val handFilter: String = "BOTH",
         val whiteW: Float = 44f,
         val keyLabels: String = "NAME",
         val fingering: String = "FOLLOW",
         val scoreWidth: Int = 900,
+        val followBacking: Boolean = false,
     )
 
     fun globalFlow(context: Context): Flow<GlobalPrefs> =
         context.practicePrefs.data.map { p ->
             GlobalPrefs(
                 baseBpm = p[KEY_BASE_BPM] ?: 100,
-                metroOn = p[KEY_METRO_ON] ?: true,
+                metroOn = p[KEY_METRO_ON] ?: false,
                 scoreMode = p[KEY_SCORE_MODE] ?: "STAFF",
                 handFilter = p[KEY_HAND_FILTER] ?: "BOTH",
                 whiteW = p[KEY_WHITE_W] ?: 44f,
                 keyLabels = p[KEY_KEY_LABELS] ?: "NAME",
                 fingering = p[KEY_FINGERING] ?: "FOLLOW",
                 scoreWidth = p[KEY_SCORE_WIDTH] ?: 900,
+                followBacking = p[KEY_FOLLOW_BACKING] ?: false,
             )
         }
 
@@ -79,6 +82,11 @@ object PracticePrefs {
     }
     suspend fun saveScoreWidth(context: Context, w: Int) {
         context.practicePrefs.edit { it[KEY_SCORE_WIDTH] = w }
+    }
+
+    /** 跟弹的单手伴奏开关(持久化,记住上次选择) */
+    suspend fun saveFollowBacking(context: Context, on: Boolean) {
+        context.practicePrefs.edit { it[KEY_FOLLOW_BACKING] = on }
     }
 
     // 每曲 BPM(对齐 Web musicsheet:practice:bpm:{scoreId})

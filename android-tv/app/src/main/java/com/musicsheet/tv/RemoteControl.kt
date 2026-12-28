@@ -110,15 +110,21 @@ class RemoteControlReceiver : BroadcastReceiver() {
             "bpm" -> vm.setBaseBpm(intent.getIntExtra("val", 100))
             // --es action speed --ei val 40..160(百分比,即 0.4~1.6)
             "speed" -> vm.setSpeed(intent.getIntExtra("val", 100) / 100f)
-            // --es action ab(开关 AB 循环) / --es action abpreset --es val full|first|second
+            // --es action ab(开关 AB 循环)
             "ab" -> vm.toggleAb()
-            "abpreset" -> vm.setAbPreset(intent.getStringExtra("val") ?: "full")
             // --es action abinterval --ei val 0|1|2|4
             "abinterval" -> vm.setAbInterval(intent.getIntExtra("val", 0).toDouble())
+            // AB 播放头选区调试口:进入选区 / OK 标 A(或 B) / 取消
+            "absel" -> vm.enterAbSelect()
+            "abok" -> vm.confirmAbSelect()
+            "abcancel" -> vm.cancelAbSelect()
             // --es action settings(开关设置浮层,用于截图校验设置面板)
             "settings" -> vm.toggleSettings()
             "abpanel" -> vm.toggleAbPanel()
-            "abgrid" -> vm.toggleAbGridMarking()
+            // 跟弹调试口:开关跟弹 / 开关伴奏 / 模拟按一个琴键(约 100ms 后松开)
+            "follow" -> vm.toggleFollow()
+            "backing" -> vm.toggleBacking()
+            "note" -> vm.simulateNote(intent.getIntExtra("val", 60))
         }
     }
 }
